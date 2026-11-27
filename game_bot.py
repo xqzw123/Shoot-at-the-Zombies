@@ -216,6 +216,7 @@ class GameBot:
         skill_capture_enabled=False,
         friend_invite_enabled=False,
         friend_name="",
+        mutual_start_role="invite",
     ):
         self.running = True
         # 单步调试模式：主循环每轮开头阻塞在 step_event，由 GUI 点"下一步"放行一轮。
@@ -256,6 +257,15 @@ class GameBot:
         self.friend_invite_cooldown = 60.0
         self._friend_last_invite_ts = 0.0
         self._friend_search_fail_ts = 0.0
+        # 互环(rich_mode=3)：两人轮流开房。role=invite 本局我主动拉对方，
+        # role=accept 本局等对方拉我并接受；每局结束点返回时翻转。
+        # 中途启动时 role=None，用画面房主或配置的起始角色判定。
+        self.mutual_mode = rich_mode == 3
+        self.mutual_start_role = mutual_start_role if mutual_start_role in ("invite", "accept") else "invite"
+        self._mutual_role = None
+        self._mutual_last_flip_ts = 0.0
+        self._mutual_accept_fail_ts = 0.0
+        self._mutual_logged = False
         self.quick_exit = quick_exit
         self.on_battle_count_changed = None
         self.expedition_in_team_max_time = time.time() + wait_time
@@ -1914,6 +1924,8 @@ class GameBot:
             self.current_battle_time = 0
             if self.mode not in [2, 3]:
                 self.battle_count_add()
+            # 互环：通关返回 = 本局结束，翻转到下一局角色
+            self._mutual_on_battle_finished()
 
             self.click(*return_button)
             print(f"战斗次数: {self.battle_count}")
@@ -2333,7 +2345,12 @@ class GameBot:
             return None
         return (self.game_window[0] + int(x), self.game_window[1] + int(y))
 
-    def _click_client(self, x, y, sleep_after=0.1):
+    def _click_client_simple(self, x, y, sleep_after=0.1):
+        """好友弹窗专用：固定窗口偏移换算 + 前台点击。
+
+        注意：不要命名为 _click_client，否则会覆盖 1681 行选技能用的
+        _click_client(cx, cy, press_delay=...)，导致选技能传 press_delay 报错。
+        """
         pos = self._client_xy(x, y)
         if not pos:
             return False
@@ -2401,7 +2418,7 @@ class GameBot:
                 return False
 
         # 好友 Tab 文字中心约 (226, 945)（客户区 542x1010）
-        self._click_client(226, 945, sleep_after=0.4)
+        self._click_client_simple(226, 945, sleep_after=0.4)
 
         last_sig = None
         same_count = 0
@@ -2455,6 +2472,298 @@ class GameBot:
 
         self._friend_search_fail_ts = time.time()
         return False
+
+    # ---- 上局队友快捷邀请弹窗（房间页右下角「是否邀请上局队友？」）----
+
+    def find_last_team_popup(self):
+        """房间页右下角是否出现「是否邀请上局队友？」快捷弹窗。
+
+        整块模板 199x86，实测在队伍页/好友列表/组队邀请弹窗/局内画面最高仅 0.376，
+        不会误判；标题固定文案，与上一局队友是谁无关。
+        """
+        return self.find_template("last-team-popup.png", 0.9)
+
+    def find_click_last_team_invite(self):
+        """点快捷弹窗的「确认」邀请上局队友；返回是否点击。"""
+        if not self.find_last_team_popup():
+            return False
+        pos = self.find_template("last-team-confirm.png", 0.9)
+        if not pos:
+            return False
+        self.click(*pos)
+        self._friend_last_invite_ts = time.time()
+        self._friend_search_fail_ts = 0.0
+        print(f"[好友] 快捷邀请上局队友「{self.friend_name}」@客户区{pos}")
+        time.sleep(0.5)
+        return True
+
+    def find_click_last_team_cancel(self):
+        """点快捷弹窗的「取消」关闭它（互环模式用来给组队邀请弹窗让路）。"""
+        if not self.find_last_team_popup():
+            return False
+        pos = self.find_template("last-team-cancel.png", 0.9)
+        if not pos:
+            return False
+        self.click(*pos)
+        print("[快捷弹窗] 点「取消」关闭「邀请上局队友」")
+        time.sleep(0.2)
+        return True
+
+    def _try_quick_invite_last_teammate(self):
+        """指定好友模式的快捷入口：弹窗在且冷却已过 → 点确认。
+
+        返回 True 表示本轮已处理（弹窗存在但冷却中也算，避免又去翻列表把
+        同一个快捷弹窗叠成两层）。弹窗不存在时返回 False，由调用方回退到
+        原有的「打开组队邀请弹窗 → 好友页下滑找人」流程。
+        """
+        if not (self.friend_invite_enabled and self.friend_name):
+            return False
+        if not self.find_last_team_popup():
+            return False
+        wait = self.friend_invite_cooldown - (time.time() - self._friend_last_invite_ts)
+        if wait > 0:
+            print(f"[好友] 快捷邀请冷却中（剩余 {wait:.1f}s），本轮跳过")
+            return True
+        return self.find_click_last_team_invite()
+
+    # ---- 互环模式(rich_mode=3)：轮流开房，我拉一把 / 对方拉我一把 ----
+
+    def find_group_invite_popup(self):
+        """屏幕上是否有「组队邀请」弹窗（用橙色「接受」按钮作锚点）。"""
+        return self.find_template("accept-invite.png", 0.9)
+
+    def find_click_reject_invite(self):
+        """点「拒绝」按钮。"""
+        return self.click_template("reject-invite.png")
+
+    def _ocr_inviter_name(self, img):
+        """读「组队邀请」弹窗里的邀请人昵称。
+
+        弹窗中昵称行在客户区 x≈150~280、y≈225~315（蓝头像右侧：账号名/战力/关卡）。
+        OCR 到的账号名形如「卓德润（14744服）」，归一化后与好友名比对。
+        """
+        engine = self._get_ocr_engine()
+        if engine is None or img is None:
+            return []
+        h, w = img.shape[:2]
+        x1, y1 = max(0, int(w * 0.20)), max(0, int(h * 0.19))
+        x2, y2 = min(w, int(w * 0.62)), min(h, int(h * 0.34))
+        roi = img[y1:y2, x1:x2]
+        if roi.size == 0:
+            return []
+        try:
+            result, _ = engine(roi)
+        except Exception:
+            return []
+        names = []
+        for item in result or []:
+            if len(item) < 2:
+                continue
+            text = str(item[1]).strip()
+            norm = self._normalize_friend_text(text)
+            if norm and not re.fullmatch(r"\d+[\.\d]*", norm) and "关卡" not in text:
+                names.append((norm, text))
+        return names
+
+    def _ocr_room_host(self, img):
+        """读左下角房主账号名，用于中途启动判定（返回按 x 排序，房主=最左）。
+
+        两套画面实测（542x1010 客户区）：
+          - 队伍页「邀请确认关卡人数已满.png」：左下「牛油果（14738服）」y≈835~862、x≈34~181（带服号）
+          - 局内游戏画面：底部「牛油果」x≈149~205、「爱季同」x≈337~395，y≈976~1000（无服号，房主在左）
+        故不能用「服」字过滤（局内无服号），也不能只取最左 ROI（局内房主 x≈149 偏中）。
+        取底部整条 y≥76%、x≤90% 的 OCR 结果，按 x 排序；调用方用好友名比对，
+        最左那个若匹配好友即判定房主是好友。
+        """
+        engine = self._get_ocr_engine()
+        if engine is None or img is None:
+            return []
+        h, w = img.shape[:2]
+        roi = img[int(h * 0.76):h, 0:int(w * 0.90)]
+        if roi.size == 0:
+            return []
+        try:
+            result, _ = engine(roi)
+        except Exception:
+            return []
+        names = []
+        y_off = int(h * 0.76)
+        for item in result or []:
+            if len(item) < 2:
+                continue
+            text = str(item[1]).strip()
+            box = item[0]
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            cx = (min(xs) + max(xs)) / 2
+            cy = (min(ys) + max(ys)) / 2 + y_off
+            norm = self._normalize_friend_text(text)
+            # 过滤：纯数字(血量/战力)、功能词、过短噪声；保留 2~12 字的中文昵称
+            if not norm or re.fullmatch(r"[\d\.]+", norm):
+                continue
+            if any(k in text for k in ("开始", "邀请", "关卡", "佣兵", "列队", "FPS", "ms")):
+                continue
+            if not re.search(r"[\u4e00-\u9fa5]", norm) or len(norm) > 12:
+                continue
+            names.append((norm, text, cx, cy))
+        # 房主在左：按 x 升序；同一水平线上取到的多个昵称会按左右排好
+        names.sort(key=lambda n: n[2])
+        return [(n[0], n[1]) for n in names]
+
+    def _mutual_decide_role(self):
+        """中途启动判定本局角色：先看待处理邀请，再看画面房主，最后用配置。"""
+        if not self.mutual_mode or not self.friend_name:
+            return
+        if self._mutual_role in ("invite", "accept"):
+            return
+        target = self._normalize_friend_text(self.friend_name)
+        img = self.take_screenshot(force_new=True)
+        if img is not None:
+            if self.find_group_invite_popup():
+                # 多人邀请列表时好友可能在第 2/3 行，用全屏 OCR 逐行匹配
+                names = self._ocr_inviter_rows(img)
+                if any(self._friend_name_matches(target, n) for n, _, _ in names):
+                    self._mutual_role = "accept"
+                    print("[互环] 检测到对方邀请，本局等待接受")
+                    return
+            hosts = self._ocr_room_host(img)
+            if hosts:
+                # 房主 = 最左那个名字（局内画面左下角房主、右下角队友）
+                host_norm, host_raw = hosts[0]
+                if self._friend_name_matches(target, host_norm):
+                    # 房主是好友 → 本局对方开的 → 本局我处于被拉方
+                    self._mutual_role = "accept"
+                    print(f"[互环] 左下角房主「{host_raw}」= 好友，本局等对方开局")
+                    return
+                if len(hosts) >= 2:
+                    # 局内两角色、房主不是好友 → 房主是自己 → 本局我开的
+                    self._mutual_role = "invite"
+                    print(f"[互环] 左下角房主「{host_raw}」= 自己，本局我开房")
+                    return
+                # 只有单个名字且非好友：多半是打完回房间只剩自己，判不出上一把 → 用配置
+        self._mutual_role = self.mutual_start_role
+        print(f"[互环] 起始角色：{'我主动拉' if self._mutual_role == 'invite' else '等对方拉'}")
+
+    def _find_accept_buttons(self, img, threshold=0.9):
+        """在截图里找**所有**「接受」按钮中心（客户区坐标），聚类去重。
+
+        多人邀请列表下每个人一行、各有一个接受按钮，find_template 只返回
+        最高分的那个会点错人，故这里用 matchTemplate + 非极大值去重。
+        """
+        template = self.template_cache.get("accept-invite.png")
+        if template is None:
+            path = os.path.join(self.template_dir, "accept-invite.png")
+            template = cv2.imread(path)
+            if template is not None:
+                self.template_cache["accept-invite.png"] = template
+        if template is None or img is None:
+            return []
+        t_h, t_w = template.shape[:2]
+        i_h, i_w = img.shape[:2]
+        if t_h > i_h or t_w > i_w:
+            return []
+        result = cv2.matchTemplate(img, template, cv2.TM_CCOEFF_NORMED)
+        ys, xs = np.where(result >= threshold)
+        points = []
+        for x, y in zip(xs, ys):
+            cx, cy = int(x) + t_w // 2, int(y) + t_h // 2
+            # 同一按钮会有多个相邻像素命中：20px 内视为同一个
+            if not any(abs(cx - px) < 20 and abs(cy - py) < 20 for px, py in points):
+                points.append((cx, cy))
+        return points
+
+    def _ocr_inviter_rows(self, img):
+        """全屏 OCR，返回所有可能的邀请人 (归一化名, 原文, 客户区 y)。
+
+        与 `_ocr_inviter_name`（只弹窗上半部分）不同：多人列表可能占满弹窗，
+        好友排在第 2/3 行时旧 ROI 读不到。过滤掉关卡/按钮/数值等功能文字。
+        """
+        engine = self._get_ocr_engine()
+        if engine is None or img is None:
+            return []
+        try:
+            result, _ = engine(img)
+        except Exception:
+            return []
+        rows = []
+        for item in result or []:
+            if len(item) < 2:
+                continue
+            text = str(item[1]).strip()
+            norm = self._normalize_friend_text(text)
+            if not norm or re.fullmatch(r"[\d\.]+", norm):
+                continue
+            if any(
+                k in text
+                for k in ("关卡", "接受", "拒绝", "组队邀请", "攻击", "金币", "额外")
+            ):
+                continue
+            if not re.search(r"[\u4e00-\u9fa5]", norm) or len(norm) > 16:
+                continue
+            ys = [p[1] for p in item[0]]
+            cy = (min(ys) + max(ys)) / 2
+            rows.append((norm, text, cy))
+        return rows
+
+    def _mutual_try_accept(self):
+        """被动方：多人邀请列表里逐行核对邀请人，只点好友那一行的「接受」。
+
+        单人弹窗实测：昵称 cy≈242、接受按钮 cy≈247，同一行 y 差约 5px，
+        故用 35px 容差按 y 配对。好友不在列表中时点「拒绝」清掉一个非好友
+        邀请，下一轮好友升到可见位置再接受。返回是否处理过。
+        """
+        if not self.mutual_mode or not self.friend_name or self._mutual_role != "accept":
+            return False
+        if time.time() - self._mutual_accept_fail_ts < 5:
+            return False
+        if not self.find_group_invite_popup():
+            return False
+        img = self.take_screenshot(force_new=True)
+        if img is None:
+            return False
+
+        target = self._normalize_friend_text(self.friend_name)
+        rows = self._ocr_inviter_rows(img)
+        buttons = self._find_accept_buttons(img)
+        hit = None
+        hit_raw = None
+        for norm, raw, cy in rows:
+            if not self._friend_name_matches(target, norm):
+                continue
+            cands = [b for b in buttons if abs(b[1] - cy) <= 35]
+            if cands:
+                hit = min(cands, key=lambda b: abs(b[1] - cy))
+                hit_raw = raw
+                break
+        if hit:
+            pos = self._client_xy(*hit)
+            if pos:
+                self.click(*pos)
+                self._mutual_accept_fail_ts = 0.0
+                print(f"[互环] 接受「{hit_raw}」的邀请 @客户区{hit}，本局对方开房")
+                time.sleep(0.5)
+                return True
+
+        seen = [t for _, t, _ in rows]
+        print(f"[互环] 邀请列表中无好友「{self.friend_name}」（读到：{seen}），点拒绝")
+        self.find_click_reject_invite()
+        self._mutual_accept_fail_ts = time.time()
+        time.sleep(0.2)
+        return True
+
+    def _mutual_on_battle_finished(self):
+        """每局结束翻转角色：我拉的→下局等对方拉；对方拉的→下局我主动拉。
+
+        结算页可能停留多轮被 find_click_return 重复命中，用 8 秒去重避免来回翻转。
+        """
+        if not self.mutual_mode or self._mutual_role not in ("invite", "accept"):
+            return
+        now = time.time()
+        if now - self._mutual_last_flip_ts < 8:
+            return
+        self._mutual_role = "accept" if self._mutual_role == "invite" else "invite"
+        self._mutual_last_flip_ts = now
+        print(f"[互环] 本局结束，下局{'我主动拉' if self._mutual_role == 'invite' else '等对方拉'}")
 
     def find_click_start_game_button(self):
         """判断能否点击开始游戏按钮"""
@@ -2773,6 +3082,17 @@ class GameBot:
                 time.sleep(0.5)
                 continue
 
+            # 互环模式：先处理「组队邀请」弹窗。
+            # 注意必须早于通用关闭——弹窗右上角 X 与 home-close-2.png 匹配 0.948，
+            # 先走通用关闭会把邀请弹窗直接关掉，永远接不到对方邀请。
+            if self.mutual_mode and self._mutual_try_accept():
+                continue
+
+            # 互环模式：右下角「是否邀请上局队友」快捷弹窗会盖住对方发来的
+            # 组队邀请弹窗，主动点「取消」清掉；必须早于通用关闭/确定。
+            if self.mutual_mode and self.find_click_last_team_cancel():
+                continue
+
             # 点击领取
             self.find_click_receive()
 
@@ -2804,6 +3124,13 @@ class GameBot:
                 battling = self.find_battling()
                 if not battling:
                     break
+
+                # 互环：对局中启动时角色还是 None，必须趁现在（局内画面、左下角
+                # 房主可见）判定本局角色。战斗循环结束后画面变结算/房间，左下角
+                # 只剩自己就判不出了，会错误兜底成「我先拉」并重复邀请。
+                if self.mutual_mode and self._mutual_role is None:
+                    self._mutual_decide_role()
+
                 # print("正在战斗中")
                 # 点击技能
                 self.find_click_skill()
@@ -2916,6 +3243,44 @@ class GameBot:
                         continue
                     # 检查当前页面是否在环球页面
                     self.find_click_im()
+                # 互环模式：3 轮流开房（我拉一把 / 对方拉我一把）
+                if self.rich_mode == 3:
+                    in_huanqiu_team = self.find_in_huanqiu_team()
+                    if not in_huanqiu_team:
+                        # 打完回房间/不在队伍页：先判定本局角色，再逐层导航进环球
+                        self._mutual_decide_role()
+                        self.find_click_base()
+                        self.find_click_experience()
+                        self.find_click_huanqiu_challenge()
+                    else:
+                        # 中途在队伍页启动：用画面房主或配置判定
+                        if self._mutual_role is None:
+                            self._mutual_decide_role()
+                        # 队友已进房（满员横幅）→ 开局，谁房主谁点开始
+                        if self.find_team_full():
+                            self.find_click_start_game_button()
+                            self.find_click_start_challenge()
+                        elif self._mutual_role == "invite":
+                            # 我方开房：走指定好友邀请流程
+                            invite_button = self.find_huanqiu_invite()
+                            if invite_button:
+                                retry_ok = (
+                                    time.time() - self._friend_search_fail_ts >= 10
+                                    and time.time() - self._friend_last_invite_ts
+                                    >= self.friend_invite_cooldown
+                                )
+                                if retry_ok:
+                                    self.click(*invite_button)
+                                    time.sleep(0.3)
+                                    self._invite_friend_once()
+                                    self.find_click_home_close()
+                                    time.sleep(0.5)
+                            else:
+                                # 邀请按钮消失：可能好友已进房，尝试开局
+                                self.find_click_start_game_button()
+                                self.find_click_start_challenge()
+                        # role=accept：什么都不做，等对方邀请弹窗（前置检测会处理）
+
                 # 土豪消费模式：0 出票邀请，2 单人自己开
                 if self.rich_mode in (0, 2):
                     in_huanqiu_team = self.find_in_huanqiu_team()
@@ -2935,31 +3300,33 @@ class GameBot:
                             self.find_click_start_game_button()
                             self.find_click_start_challenge()
                         else:
-                            invite_button = self.find_huanqiu_invite()
-                            if invite_button:
-                                if self.friend_invite_enabled and self.friend_name:
-                                    # 指定好友：不发布招募，好友页找人邀请；
-                                    # 失败/冷却期间不重复弹窗
-                                    retry_ok = (
-                                        time.time() - self._friend_search_fail_ts >= 10
-                                        and time.time() - self._friend_last_invite_ts
-                                        >= self.friend_invite_cooldown
-                                    )
-                                    if retry_ok:
+                            # 指定好友：优先用右下角「邀请上局队友」快捷弹窗，
+                            # 没出现/不生效时仍回退到原有的好友页翻列表流程。
+                            if not self._try_quick_invite_last_teammate():
+                                invite_button = self.find_huanqiu_invite()
+                                if invite_button:
+                                    if self.friend_invite_enabled and self.friend_name:
+                                        # 不发布招募，好友页找人邀请；失败/冷却期间不重复弹窗
+                                        retry_ok = (
+                                            time.time() - self._friend_search_fail_ts >= 10
+                                            and time.time() - self._friend_last_invite_ts
+                                            >= self.friend_invite_cooldown
+                                        )
+                                        if retry_ok:
+                                            self.click(*invite_button)
+                                            time.sleep(0.3)
+                                            self._invite_friend_once()
+                                            self.find_click_home_close()
+                                            time.sleep(0.5)
+                                    else:
                                         self.click(*invite_button)
-                                        time.sleep(0.3)
-                                        self._invite_friend_once()
+                                        time.sleep(0.2)
+                                        self.find_click_huanqiu_post_recruitment()
                                         self.find_click_home_close()
-                                        time.sleep(0.5)
+                                        time.sleep(1)
                                 else:
-                                    self.click(*invite_button)
-                                    time.sleep(0.2)
-                                    self.find_click_huanqiu_post_recruitment()
-                                    self.find_click_home_close()
-                                    time.sleep(1)
-                            else:
-                                self.find_click_start_game_button()
-                                self.find_click_start_challenge()
+                                    self.find_click_start_game_button()
+                                    self.find_click_start_challenge()
             # 是否刷卡关
             if self.mode == 1:
                 # 先确定位置
@@ -3296,6 +3663,15 @@ class GameBotGUI:
             command=self.on_rich_mode_changed,
         )
         self.rich_poor_radio.pack(side=tk.LEFT, padx=5)
+        # 互环：仅环球显示，放在第一个 radio 前，避免撑宽窗口
+        self.rich_mutual_radio = ttk.Radiobutton(
+            self.rich_radio_frame,
+            text="互环（轮流开房）",
+            variable=self.rich_mode_var,
+            value=3,
+            command=self.on_rich_mode_changed,
+        )
+        self.rich_mutual_radio.pack(side=tk.LEFT, padx=5, before=self.rich_normal_radio)
 
         # 指定好友：挂在「我是土豪（出票）」下，独占第二行，仅环球模式可见
         self.friend_invite_frame = ttk.Frame(self.rich_mode_frame)
@@ -3315,6 +3691,7 @@ class GameBotGUI:
         ttk.Label(self.friend_invite_frame, text="好友昵称（不含服号）").pack(
             side=tk.LEFT, padx=2
         )
+
         self.rich_mode_frame.grid(row=2, column=1, columnspan=2, padx=10, pady=5, sticky=tk.W)
 
         # 秒退选项（仅普通远征、主线显示）
@@ -3568,13 +3945,15 @@ class GameBotGUI:
         if mode in ["环球", "普通远征"]:
             self.rich_mode_label.grid(row=2, column=0, padx=10, pady=5, sticky=tk.W)
             self.rich_mode_frame.grid(row=2, column=1, columnspan=2, padx=10, pady=5, sticky=tk.W)
-            # 远征不支持单人：隐藏「土豪单人」并回退到出票模式，避免旧配置仍按单人逻辑跑
+            # 远征不支持单人/互环：隐藏并回退到出票模式，避免旧配置仍按单人逻辑跑
             if mode == "普通远征":
                 self.rich_single_radio.pack_forget()
-                if self.rich_mode_var.get() == 2:
+                self.rich_mutual_radio.pack_forget()
+                if self.rich_mode_var.get() in (2, 3):
                     self.rich_mode_var.set(0)
             else:
                 self.rich_single_radio.pack(side=tk.LEFT, padx=5, before=self.rich_poor_radio)
+                self.rich_mutual_radio.pack(side=tk.LEFT, padx=5, before=self.rich_normal_radio)
         else:
             self.rich_mode_label.grid_remove()
             self.rich_mode_frame.grid_remove()
@@ -3590,9 +3969,16 @@ class GameBotGUI:
         self.on_rich_mode_changed()
 
     def on_rich_mode_changed(self):
-        """仅环球 + 土豪出票时显示第二行的「指定好友」；切模式不清空已填昵称。"""
-        if self.mode_var.get() == "环球" and self.rich_mode_var.get() == 0:
+        """环球下：土豪出票/互环都显示好友名；互环必填且隐藏勾选框。"""
+        rich = self.rich_mode_var.get()
+        show_friend = self.mode_var.get() == "环球" and rich in (0, 3)
+        if show_friend:
             self.friend_invite_frame.grid(row=1, column=0, sticky=tk.W, pady=(4, 0))
+            # 互环必填好友名，勾选框无意义；土豪出票保留勾选
+            if rich == 3:
+                self.friend_invite_check.pack_forget()
+            elif self.friend_invite_check.winfo_manager() != "pack":
+                self.friend_invite_check.pack(side=tk.LEFT, padx=(5, 2), before=self.friend_name_entry)
         else:
             self.friend_invite_frame.grid_remove()
 
@@ -3613,14 +3999,20 @@ class GameBotGUI:
                 self.friend_invite_var.get() and mode == 0 and rich_mode == 0
             )
             friend_name = self.friend_name_var.get().strip()
-            if self.friend_invite_var.get() and not friend_name:
-                messagebox.showerror("错误", "已勾选「指定好友」，请输入好友昵称")
+            mutual_mode = mode == 0 and rich_mode == 3
+            if mutual_mode and not friend_name:
+                messagebox.showerror("错误", "互环模式必须填写对方游戏昵称")
                 return
-            if self.friend_invite_var.get() and not friend_invite_enabled:
-                messagebox.showerror(
-                    "错误", "「指定好友」仅支持环球模式 + 我是土豪（出票）"
-                )
-                return
+            # 互环模式下好友名必填，勾选框已隐藏，忽略其残留状态
+            if not mutual_mode:
+                if self.friend_invite_var.get() and not friend_name:
+                    messagebox.showerror("错误", "已勾选「指定好友」，请输入好友昵称")
+                    return
+                if self.friend_invite_var.get() and not friend_invite_enabled:
+                    messagebox.showerror(
+                        "错误", "「指定好友」仅支持环球模式 + 我是土豪（出票）"
+                    )
+                    return
 
             # 获取5个优先技能（将中文名称转换为模板文件名）
             priority_skills = []
@@ -3678,6 +4070,8 @@ class GameBotGUI:
             )
             if friend_invite_enabled:
                 print(f"[好友] 已开启指定好友：{friend_name}（邀请冷却 60s）")
+            if mutual_mode:
+                print(f"[互环] 已开启：对方「{friend_name}」，默认我先拉（对局中启动则按画面房主判定）")
             if exclude_ammo:
                 print("[选技能] 已开启：排除枪械「元素弹药」")
             for fam, names in priority_derivatives.items():
@@ -3697,6 +4091,7 @@ class GameBotGUI:
                 self.rich_normal_radio,
                 self.rich_single_radio,
                 self.rich_poor_radio,
+                self.rich_mutual_radio,
             ):
                 radio.config(state=tk.DISABLED)
             self.friend_invite_check.config(state=tk.DISABLED)
@@ -3760,6 +4155,7 @@ class GameBotGUI:
             self.rich_normal_radio,
             self.rich_single_radio,
             self.rich_poor_radio,
+            self.rich_mutual_radio,
         ):
             radio.config(state=tk.NORMAL)
         self.friend_invite_check.config(state=tk.NORMAL)
