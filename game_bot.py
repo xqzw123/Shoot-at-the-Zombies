@@ -214,6 +214,8 @@ class GameBot:
         priority_derivatives=None,
         exclude_element_ammo=False,
         skill_capture_enabled=False,
+        friend_invite_enabled=False,
+        friend_name="",
     ):
         self.running = True
         # 单步调试模式：主循环每轮开头阻塞在 step_event，由 GUI 点"下一步"放行一轮。
@@ -247,6 +249,13 @@ class GameBot:
         self._ocr_engine = None
         self._ocr_load_failed = False
         self.rich_mode = rich_mode
+        # 环球指定好友：勾选后不走"发布招募"，而是在组队邀请弹窗的好友页
+        # 滚动查找目标昵称并邀请；游戏侧邀请有 60 秒冷却。
+        self.friend_invite_enabled = bool(friend_invite_enabled)
+        self.friend_name = re.sub(r"\s+", "", str(friend_name or ""))
+        self.friend_invite_cooldown = 60.0
+        self._friend_last_invite_ts = 0.0
+        self._friend_search_fail_ts = 0.0
         self.quick_exit = quick_exit
         self.on_battle_count_changed = None
         self.expedition_in_team_max_time = time.time() + wait_time
@@ -1163,6 +1172,10 @@ class GameBot:
         if huanqiu_team:
             return True
         return False
+
+    def find_team_full(self):
+        """环球队伍是否已满员：出现「关卡人数已满」横幅（好友已进房）。"""
+        return self.find_template("team-full-banner.png", 0.9) is not None
 
     def find_click_home_close(self):
         """判断能否点击关闭按钮；点到返回 True。"""
@@ -2292,6 +2305,157 @@ class GameBot:
         """判断能否点击环球发布招募按钮"""
         self.click_template("huanqiu-post-recruitmen.png")
 
+    # ---- 环球指定好友：组队邀请弹窗 → 好友页 → OCR 找昵称 → 邀请 ----
+
+    @staticmethod
+    def _normalize_friend_text(s):
+        """昵称归一化：去空白、去掉（xxxx服）后缀，便于 OCR 子串匹配。"""
+        s = re.sub(r"[\s\u3000]+", "", str(s or ""))
+        s = re.sub(r"[（(]\d+服.*$", "", s)
+        return s
+
+    @staticmethod
+    def _friend_name_matches(target, candidate):
+        """输入昵称与 OCR 昵称是否视为同一人；OCR 偶发错字用相似度兜底。"""
+        if not target or not candidate:
+            return False
+        if len(target) >= 2 and len(candidate) >= 2:
+            if target in candidate or candidate in target:
+                return True
+        from difflib import SequenceMatcher
+
+        threshold = 0.75 if len(target) >= 4 else 0.85
+        return SequenceMatcher(None, target, candidate).ratio() >= threshold
+
+    def _client_xy(self, x, y):
+        """客户区坐标 → 屏幕坐标（click/swipe 均用屏幕坐标）。"""
+        if not self.game_window and not self.find_game_window():
+            return None
+        return (self.game_window[0] + int(x), self.game_window[1] + int(y))
+
+    def _click_client(self, x, y, sleep_after=0.1):
+        pos = self._client_xy(x, y)
+        if not pos:
+            return False
+        self.click(*pos)
+        if sleep_after > 0:
+            time.sleep(sleep_after)
+        return True
+
+    def _ocr_friend_rows(self, img):
+        """从组队邀请弹窗截图中识别好友昵称列，返回 [(归一化昵称, 文字中心y, OCR原文), ...]。"""
+        engine = self._get_ocr_engine()
+        if engine is None or img is None:
+            return []
+        try:
+            result, _ = engine(img)
+        except Exception as e:
+            if self.match_log_enabled:
+                print(f"[好友] OCR 失败: {e}")
+            return []
+        rows = []
+        for item in result or []:
+            if len(item) < 2:
+                continue
+            text = str(item[1]).strip()
+            if not text:
+                continue
+            box = item[0]
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            cx = (min(xs) + max(xs)) / 2
+            cy = (min(ys) + max(ys)) / 2
+            # 昵称列在客户区 x≈140~360、y≈200~800；其余是等级/战力/在线/按钮/说明
+            if not (130 <= cx <= 370 and 200 <= cy <= 800):
+                continue
+            norm = self._normalize_friend_text(text)
+            if not norm or re.fullmatch(r"\d+", norm):
+                continue
+            rows.append((norm, cy, text))
+        return sorted(rows, key=lambda r: r[1])
+
+    def _friend_invite_buttons(self):
+        """好友列表中所有橙色邀请按钮，返回客户区中心坐标列表。"""
+        if not self.game_window and not self.find_game_window():
+            return []
+        buttons = self.find_all_templates("friend-invite.png", 0.92)
+        return [(x - self.game_window[0], y - self.game_window[1]) for x, y in buttons]
+
+    def _invite_friend_once(self):
+        """在已打开的组队邀请弹窗里切到好友页，滚动找人并点邀请。
+
+        返回 True=已发送邀请；False=未找到/未就绪（调用方负责关闭弹窗）。
+        """
+        target = self._normalize_friend_text(self.friend_name)
+        if not target:
+            return False
+
+        # 游戏侧 60 秒冷却：两次邀请之间至少间隔 60 秒
+        wait = self.friend_invite_cooldown - (time.time() - self._friend_last_invite_ts)
+        if wait > 0:
+            print(f"[好友] 邀请冷却中，等待 {wait:.1f}s")
+            end = time.time() + wait
+            while self.running and time.time() < end:
+                time.sleep(0.2)
+            if not self.running:
+                return False
+
+        # 好友 Tab 文字中心约 (226, 945)（客户区 542x1010）
+        self._click_client(226, 945, sleep_after=0.4)
+
+        last_sig = None
+        same_count = 0
+        max_scroll = 30
+        for scroll in range(max_scroll + 1):
+            if not self.running:
+                return False
+            img = self.take_screenshot(force_new=True)
+            if img is None:
+                time.sleep(0.2)
+                continue
+            names = self._ocr_friend_rows(img)
+            sig = "|".join(n for n, _, _ in names)
+            same_count = same_count + 1 if sig and sig == last_sig else 0
+            last_sig = sig
+
+            buttons = self._friend_invite_buttons()
+            if not buttons and scroll >= 2:
+                print("[好友] 未识别到好友邀请按钮，可能未切到好友页或 OCR 不可用")
+                self._friend_search_fail_ts = time.time()
+                return False
+
+            hit = None
+            for norm, cy, raw in names:
+                if not self._friend_name_matches(target, norm):
+                    continue
+                # 昵称与该行邀请按钮 y 坐标相差约 17~20px，40px 内视为同一行
+                cands = [b for b in buttons if abs(b[1] - cy) < 40]
+                if cands:
+                    hit = min(cands, key=lambda b: abs(b[1] - cy))
+                    print(f"[好友] 找到「{raw}」→ 点击邀请 @客户区{hit}")
+                    break
+                print(f"[好友] 找到「{raw}」，但该行邀请按钮未就绪，继续下滑")
+            if hit:
+                pos = self._client_xy(*hit)
+                if pos:
+                    self.click(*pos)
+                    self._friend_last_invite_ts = time.time()
+                    self._friend_search_fail_ts = 0.0
+                    time.sleep(0.3)
+                    return True
+
+            if same_count >= 2 or scroll >= max_scroll:
+                if scroll >= max_scroll:
+                    print(f"[好友] 下滑 {max_scroll} 次仍未找到「{self.friend_name}」")
+                else:
+                    print(f"[好友] 已滑到好友列表底部，未找到「{self.friend_name}」")
+                self._friend_search_fail_ts = time.time()
+                return False
+            self.swipe_up(350)
+
+        self._friend_search_fail_ts = time.time()
+        return False
+
     def find_click_start_game_button(self):
         """判断能否点击开始游戏按钮"""
         self.click_template("start-game-button.png")
@@ -2765,16 +2929,37 @@ class GameBot:
                         self.find_click_start_game_button()
                         self.find_click_start_challenge()
                     else:
-                        invite_button = self.find_huanqiu_invite()
-                        if invite_button:
-                            self.click(*invite_button)
-                            time.sleep(0.2)
-                            self.find_click_huanqiu_post_recruitment()
-                            self.find_click_home_close()
-                            time.sleep(1)
-                        else:
+                        # 队伍满员（有人进房）时会出现「关卡人数已满」横幅，
+                        # 此时"邀请"按钮仍在屏幕上，必须优先开局，不能继续邀请。
+                        if self.find_team_full():
                             self.find_click_start_game_button()
                             self.find_click_start_challenge()
+                        else:
+                            invite_button = self.find_huanqiu_invite()
+                            if invite_button:
+                                if self.friend_invite_enabled and self.friend_name:
+                                    # 指定好友：不发布招募，好友页找人邀请；
+                                    # 失败/冷却期间不重复弹窗
+                                    retry_ok = (
+                                        time.time() - self._friend_search_fail_ts >= 10
+                                        and time.time() - self._friend_last_invite_ts
+                                        >= self.friend_invite_cooldown
+                                    )
+                                    if retry_ok:
+                                        self.click(*invite_button)
+                                        time.sleep(0.3)
+                                        self._invite_friend_once()
+                                        self.find_click_home_close()
+                                        time.sleep(0.5)
+                                else:
+                                    self.click(*invite_button)
+                                    time.sleep(0.2)
+                                    self.find_click_huanqiu_post_recruitment()
+                                    self.find_click_home_close()
+                                    time.sleep(1)
+                            else:
+                                self.find_click_start_game_button()
+                                self.find_click_start_challenge()
             # 是否刷卡关
             if self.mode == 1:
                 # 先确定位置
@@ -2963,6 +3148,9 @@ class GameBotGUI:
                     # 加载消费模式
                     rich_mode = config.get("rich_mode", 0)
                     self.rich_mode_var.set(rich_mode)
+                    # 加载环球指定好友（挂在土豪出票模式下）
+                    self.friend_invite_var.set(config.get("friend_invite_enabled", False))
+                    self.friend_name_var.set(config.get("friend_name", ""))
                     # 加载秒退模式
                     quick_exit = config.get("quick_exit", False)
                     self.quick_exit_var.set(quick_exit)
@@ -3024,6 +3212,8 @@ class GameBotGUI:
                 "game_title": self.game_title_var.get(),
                 "mode": self.mode_var.get(),
                 "rich_mode": self.rich_mode_var.get(),
+                "friend_invite_enabled": self.friend_invite_var.get(),
+                "friend_name": self.friend_name_var.get().strip(),
                 "quick_exit": self.quick_exit_var.get(),
                 "background_mode": self.background_mode_var.get(),
                 "match_log_enabled": self.match_log_var.get(),
@@ -3077,18 +3267,54 @@ class GameBotGUI:
         self.rich_mode_label = ttk.Label(self.root, text="消费模式:")
         self.rich_mode_label.grid(row=2, column=0, padx=10, pady=5, sticky=tk.W)
         self.rich_mode_frame = ttk.Frame(self.root)
+        # 两行结构：第 1 行三个单选框，第 2 行指定好友。
+        # 必须用 grid 分行——pack 的 side=BOTTOM 会被挤到 LEFT 控件右侧，撑宽窗口。
+        self.rich_radio_frame = ttk.Frame(self.rich_mode_frame)
+        self.rich_radio_frame.grid(row=0, column=0, sticky=tk.W)
         self.rich_mode_var = tk.IntVar(value=0)
-        ttk.Radiobutton(
-            self.rich_mode_frame, text="我是土豪（出票）", variable=self.rich_mode_var, value=0
-        ).pack(side=tk.LEFT, padx=5)
+        self.rich_normal_radio = ttk.Radiobutton(
+            self.rich_radio_frame,
+            text="我是土豪（出票）",
+            variable=self.rich_mode_var,
+            value=0,
+            command=self.on_rich_mode_changed,
+        )
+        self.rich_normal_radio.pack(side=tk.LEFT, padx=5)
         self.rich_single_radio = ttk.Radiobutton(
-            self.rich_mode_frame, text="土豪单人（自己开）", variable=self.rich_mode_var, value=2
+            self.rich_radio_frame,
+            text="土豪单人（自己开）",
+            variable=self.rich_mode_var,
+            value=2,
+            command=self.on_rich_mode_changed,
         )
         self.rich_single_radio.pack(side=tk.LEFT, padx=5)
         self.rich_poor_radio = ttk.Radiobutton(
-            self.rich_mode_frame, text="我是穷B（不出票）", variable=self.rich_mode_var, value=1
+            self.rich_radio_frame,
+            text="我是穷B（不出票）",
+            variable=self.rich_mode_var,
+            value=1,
+            command=self.on_rich_mode_changed,
         )
         self.rich_poor_radio.pack(side=tk.LEFT, padx=5)
+
+        # 指定好友：挂在「我是土豪（出票）」下，独占第二行，仅环球模式可见
+        self.friend_invite_frame = ttk.Frame(self.rich_mode_frame)
+        self.friend_invite_var = tk.BooleanVar(value=False)
+        self.friend_invite_check = ttk.Checkbutton(
+            self.friend_invite_frame,
+            text="指定好友",
+            variable=self.friend_invite_var,
+            command=self.on_rich_mode_changed,
+        )
+        self.friend_invite_check.pack(side=tk.LEFT, padx=(5, 2))
+        self.friend_name_var = tk.StringVar(value="")
+        self.friend_name_entry = ttk.Entry(
+            self.friend_invite_frame, textvariable=self.friend_name_var, width=16
+        )
+        self.friend_name_entry.pack(side=tk.LEFT, padx=2)
+        ttk.Label(self.friend_invite_frame, text="好友昵称（不含服号）").pack(
+            side=tk.LEFT, padx=2
+        )
         self.rich_mode_frame.grid(row=2, column=1, columnspan=2, padx=10, pady=5, sticky=tk.W)
 
         # 秒退选项（仅普通远征、主线显示）
@@ -3361,6 +3587,15 @@ class GameBotGUI:
             self.quick_exit_label.grid_remove()
             self.quick_exit_check.grid_remove()
 
+        self.on_rich_mode_changed()
+
+    def on_rich_mode_changed(self):
+        """仅环球 + 土豪出票时显示第二行的「指定好友」；切模式不清空已填昵称。"""
+        if self.mode_var.get() == "环球" and self.rich_mode_var.get() == 0:
+            self.friend_invite_frame.grid(row=1, column=0, sticky=tk.W, pady=(4, 0))
+        else:
+            self.friend_invite_frame.grid_remove()
+
     def start_bot(self):
         """开始运行游戏机器人"""
         try:
@@ -3373,6 +3608,19 @@ class GameBotGUI:
             battle_time = self.battle_time_var.get()
             rich_mode = self.rich_mode_var.get()
             quick_exit = self.quick_exit_var.get()
+            # 指定好友仅环球 + 土豪出票有效
+            friend_invite_enabled = bool(
+                self.friend_invite_var.get() and mode == 0 and rich_mode == 0
+            )
+            friend_name = self.friend_name_var.get().strip()
+            if self.friend_invite_var.get() and not friend_name:
+                messagebox.showerror("错误", "已勾选「指定好友」，请输入好友昵称")
+                return
+            if self.friend_invite_var.get() and not friend_invite_enabled:
+                messagebox.showerror(
+                    "错误", "「指定好友」仅支持环球模式 + 我是土豪（出票）"
+                )
+                return
 
             # 获取5个优先技能（将中文名称转换为模板文件名）
             priority_skills = []
@@ -3410,6 +3658,8 @@ class GameBotGUI:
                 priority_derivatives,
                 exclude_ammo,
                 False,
+                friend_invite_enabled,
+                friend_name,
             )
             self.bot.on_battle_count_changed = self._update_battle_count
             # 正确识别/点击依赖固定客户区尺寸，开始前必须先调整
@@ -3426,6 +3676,8 @@ class GameBotGUI:
                 f"[抢队] 点间隔 {self.recruit_interval_var.get():.2f}s，"
                 f"按新队伍出现统计抢中率"
             )
+            if friend_invite_enabled:
+                print(f"[好友] 已开启指定好友：{friend_name}（邀请冷却 60s）")
             if exclude_ammo:
                 print("[选技能] 已开启：排除枪械「元素弹药」")
             for fam, names in priority_derivatives.items():
@@ -3441,8 +3693,14 @@ class GameBotGUI:
             # 禁用所有参数控件
             self.game_title_entry.config(state=tk.DISABLED)
             self.mode_combo.config(state=tk.DISABLED)
-            for child in self.rich_mode_frame.winfo_children():
-                child.config(state=tk.DISABLED)
+            for radio in (
+                self.rich_normal_radio,
+                self.rich_single_radio,
+                self.rich_poor_radio,
+            ):
+                radio.config(state=tk.DISABLED)
+            self.friend_invite_check.config(state=tk.DISABLED)
+            self.friend_name_entry.config(state=tk.DISABLED)
             self.quick_exit_check.config(state=tk.DISABLED)
             self.background_mode_check.config(state=tk.DISABLED)
             self.match_log_check.config(state=tk.DISABLED)
@@ -3498,8 +3756,14 @@ class GameBotGUI:
         # 启用所有参数控件
         self.game_title_entry.config(state=tk.NORMAL)
         self.mode_combo.config(state=tk.NORMAL)
-        for child in self.rich_mode_frame.winfo_children():
-            child.config(state=tk.NORMAL)
+        for radio in (
+            self.rich_normal_radio,
+            self.rich_single_radio,
+            self.rich_poor_radio,
+        ):
+            radio.config(state=tk.NORMAL)
+        self.friend_invite_check.config(state=tk.NORMAL)
+        self.friend_name_entry.config(state=tk.NORMAL)
         self.quick_exit_check.config(state=tk.NORMAL)
         self.background_mode_check.config(state=tk.NORMAL)
         self.match_log_check.config(state=tk.NORMAL)
