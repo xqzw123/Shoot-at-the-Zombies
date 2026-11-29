@@ -15,10 +15,32 @@ import sys
 import argparse
 import atexit
 import json
+import shutil
 from pynput import keyboard, mouse
 import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext
+from tkinter import ttk, messagebox, scrolledtext, filedialog
 import threading
+
+# 运行日志：相对路径，随工作目录（发布版为 %APPDATA%\jiangshikaipao）。
+LOG_FILE = "bot.log"
+LOG_BACKUP = "bot.log.1"  # 启动时轮转，只保留最近一次运行的历史日志
+
+
+def rotate_log_file(log_file=LOG_FILE, backup_file=LOG_BACKUP):
+    """启动时把上一份日志转存为 .1，当前日志重新开始。
+
+    只保留一份历史：既不跨多次运行无限累积，又留下排查问题所需的上次日志。
+    轮转失败（如日志被其它进程占用）时静默跳过，不影响程序启动。
+    """
+    try:
+        if os.path.isfile(log_file):
+            if os.path.exists(backup_file):
+                os.remove(backup_file)
+            os.rename(log_file, backup_file)
+            return True
+    except OSError:
+        pass
+    return False
 
 SKILL_LIST = [
     # 同一技能的不同图标版本放同一组（含衍生词条）：
@@ -279,6 +301,11 @@ class GameBot:
         # 用状态而非死等时间（倒计时约10秒，死等8秒会在弹窗出现前误判为不在深渊页）。
         self.abyss_pending_battle = False
         self.abyss_pending_since = 0
+
+        # 征途：点准备后进入"等待其他玩家"状态。等待期间主循环只打印等待日志，
+        # 不再跑房间判定/入口链路，避免按钮状态短暂落空时误去大厅上滑刷卡片。
+        self.zhentu_ready_waiting = False
+        self.zhentu_ready_wait_logged = False
 
         # 元素试炼：本次运行已完成轮数、次数用完日志去重
         self.element_count = 0
@@ -1009,7 +1036,7 @@ class GameBot:
         if self.background_mode and self._get_hwnd():
             # 后台模式：发送拖动消息
             self._post_drag(center_x, start_y, center_x, end_y, duration)
-            time.sleep(1.5)
+            self._wait_render(1.5)
             return
 
         pyautogui.moveTo(center_x, start_y, duration=0.1)
@@ -1018,7 +1045,17 @@ class GameBot:
         pyautogui.moveTo(center_x, end_y, duration=duration, tween=pyautogui.easeOutQuad)
         time.sleep(0.15)
         pyautogui.mouseUp()
-        time.sleep(1.5)
+        self._wait_render(1.5)
+
+    def _wait_render(self, seconds, step=0.1):
+        """等待页面渲染，但 ESC 停止后立刻返回（分片检查 running）。"""
+        deadline = time.time() + seconds
+        while self.running and time.time() < deadline:
+            time.sleep(min(step, max(0, deadline - time.time())))
+
+    def swipe_down(self, distance=200):
+        """在游戏窗口中间向下滑动（用于征挑战按钮被滑出顶部时回拉）。"""
+        self.swipe_up(-distance)
 
     def press_key(self, key, presses=1, interval=0.1, human_like=True):
         """模拟按键"""
@@ -1853,7 +1890,7 @@ class GameBot:
         """
         try:
             os.makedirs(self.screenshot_dir, exist_ok=True)
-            mode_name = {0: "环球", 1: "主线", 2: "普通远征", 4: "深渊", 5: "元素"}.get(
+            mode_name = {0: "环球", 1: "主线", 2: "普通远征", 4: "深渊", 5: "元素", 6: "寰球征途"}.get(
                 getattr(self, "mode", -1), f"m{getattr(self, 'mode', -1)}"
             )
             safe_tag = re.sub(r"[^\w\u4e00-\u9fff-]", "", str(tag))
@@ -2219,6 +2256,344 @@ class GameBot:
         self.click_first_template(
             ["expedition-challenge.png", "expedition-challenge-1.png"]
         )
+
+    def find_zhentu_title(self):
+        """定位历练大厅「寰球征途」卡片标题（备用锚点）。"""
+        return self.find_template("huanqiu-zhentu-title.png", threshold=0.9)
+
+    def find_zhentu_challenge_anchor(self):
+        """定位征途卡片特有的「副本选择 + 挑战」按钮组。
+
+        同页多个橙色「挑战」按钮外观相同，且滚动位置会随入口路径变化：
+        用绿色「副本选择」做邻居才能唯一锁定征途挑战，标题滑出屏幕时仍可用。
+        """
+        return self.find_template("huanqiu-zhentu-challenge.png", threshold=0.85)
+
+    def find_click_zhentu_challenge(self):
+        """点击寰球征途卡片的「挑战」按钮；按钮不完整可见时返回 False 让调用方滚动。"""
+        anchor = self.find_zhentu_challenge_anchor()
+        if anchor:
+            # 按钮组模板左上角(220,224)，组内挑战按钮中心(428,253) → 相对模板中心偏移(+71,0)
+            btn_x, btn_y = anchor[0] + 71, anchor[1]
+        else:
+            title = self.find_zhentu_title()
+            if not title:
+                return False
+            btn_x, btn_y = title[0] + 301, title[1] + 154
+        btn_client_y = btn_y - self.game_window[1]
+        # 留出 80px 安全边距：贴到窗口上下边缘的按钮点不到，继续滚动
+        if btn_client_y > 880 or btn_client_y < 80:
+            print(f"[征途] 挑战按钮尚未完整露出(客户区y={btn_client_y})，调整滚动")
+            return False
+        self.click(btn_x, btn_y, human_like=False)
+        time.sleep(0.3)
+        print("[征途] 点击寰球征途挑战按钮")
+        return True
+
+    def scroll_zhentu_toward_challenge(self):
+        """按锚点位置自适应滚动；一次滚动量按缺口计算，不用固定 200px。"""
+        anchor = self.find_zhentu_challenge_anchor()
+        btn_y = anchor[1] - self.game_window[1] if anchor else None
+        if btn_y is None:
+            title = self.find_zhentu_title()
+            if title:
+                btn_y = title[1] - self.game_window[1] + 154
+        if btn_y is not None and btn_y > 880:
+            distance = min(400, max(120, int(btn_y - 720)))
+            print(f"[征途] 挑战按钮偏下，上滑 {distance}px")
+            self.swipe_up(distance)
+            return
+        if btn_y is not None and btn_y < 80:
+            distance = min(400, max(120, int(720 - btn_y)))
+            print(f"[征途] 挑战按钮已在顶部之上，下滑 {distance}px")
+            self.swipe_down(distance)
+            return
+        # 锚点完全不可见：先判断当前到底在哪一页，避免在非大厅页盲目上滑。
+        # 诊断用：不再只刷「未找到征途卡片」，而是给出页面证据，定位导航失败。
+        at_base = self.find_template("base-lilian-hall-2.png", 0.85)
+        at_lobby = self.find_template("experience.png", 0.85)
+        if at_base and not at_lobby:
+            print("[征途] 仍在基地主页(未见历练大厅页标签)，上滑无法找到卡片，需先进入历练大厅")
+        elif at_lobby:
+            print("[征途] 在历练大厅页但征途卡片未露出，上滑 240px 继续查找")
+        else:
+            print("[征途] 未识别当前页面(既非基地也非大厅)，上滑 240px 继续查找")
+        self.swipe_up(240)
+
+    def _wait_click_template(self, template_name, timeout=4.0, interval=0.3):
+        """等待页面渲染并重试点击模板，避免切换动画期间漏点。
+
+        ESC 停止后 running=False，必须立刻退出等待，不能继续点击。
+        """
+        deadline = time.time() + timeout
+        while self.running and time.time() < deadline:
+            if self.click_template(template_name):
+                return True
+            time.sleep(interval)
+        return False
+
+    def find_click_zhentu_team_hall(self):
+        """征途房间专用于点「组队大厅」。
+
+        通用模板 expedition-team-hall.png 在征途房间实测分数只有 0.842，
+        贴着默认阈值 0.8，房间背景/按钮状态一变就匹配不到，整条入口链路空转。
+        因此：放宽阈值到 0.7；若仍不中，确认处于房间页后用固定坐标兜底
+        （窗口客户区固定 542x1010，组队大厅按钮中心实测 (488,918)）。
+        """
+        # 首选征途专用模板：跨巨兽巢穴/深海遗迹/雾隐秘坛等各副本分数 0.95~1.0，
+        # 新增副本只要按钮样式不变就能通用；不用旧通用模板(实测仅 0.842)。
+        pos = self.find_template("zhentu-team-hall.png", threshold=0.85)
+        if pos:
+            self.click(*pos)
+            print("[征途] 已点击组队大厅(专用模板)")
+            return True
+        pos = self.find_template("expedition-team-hall.png", threshold=0.7)
+        if pos:
+            self.click(*pos)
+            print("[征途] 已点击组队大厅(通用模板)")
+            return True
+        in_room = (
+            self.find_template("start-game-button.png", threshold=0.85)
+            or self.find_template("expedition-ready.png", threshold=0.85)
+        )
+        if in_room:
+            x = self.game_window[0] + 488
+            y = self.game_window[1] + 918
+            self.click(x, y)
+            print("[征途] 已点击组队大厅(固定坐标 488,918)")
+            return True
+        return False
+
+    def _wait_zhentu_team_hall(self, timeout=4.0, interval=0.3):
+        """等待房间页渲染并重试点击组队大厅；ESC 后立刻停止。"""
+        deadline = time.time() + timeout
+        while self.running and time.time() < deadline:
+            if self.find_click_zhentu_team_hall():
+                return True
+            time.sleep(interval)
+        return False
+
+    def zhentu_rejoin_hall(self):
+        """征途专属重加：组队大厅 → 快速加入；绝不点「开始游戏」（房主出票）。"""
+        if not self.find_click_zhentu_team_hall():
+            print("[征途] 未找到组队大厅按钮，本轮重加失败")
+            return False
+        time.sleep(1.0)
+        if not self._wait_click_template("expedition-fast-join.png"):
+            print("[征途] 未找到快速加入按钮，本轮重加失败")
+            return False
+        self.expedition_in_team_max_time = time.time() + self.wait_time
+        # 重新加入是新队伍，清掉上一队的"已准备"等待状态
+        self.zhentu_ready_waiting = False
+        self.zhentu_ready_wait_logged = False
+        print("[征途] 已重新点击组队大厅 → 快速加入")
+        return True
+
+    def find_click_zhentu_back(self):
+        """点击征途房间/大厅左下角返回箭头（进入历练大厅用）。
+
+        注意：在房间页点它会弹「是否离开并退出当前队伍」确认框，
+        主循环已禁止在征途模式主动调用，仅在明确需要退出时使用。
+        """
+        return self.click_template("zhentu-back.png")
+
+    def find_click_leave_team_cancel(self):
+        """识别「您是否要离开此玩法并退出当前的队伍？」确认框并点「取消」留在队伍。
+
+        该弹窗会遮住房间页所有按钮，若不先关掉，后续模板判定全失败会陷入死循环。
+        """
+        if self.find_template("leave-team-confirm.png", threshold=0.85):
+            if self.click_template("leave-cancel.png"):
+                print("[征途] 检测到离开队伍确认框，点取消留在队伍")
+                return True
+        return False
+
+    def zhentu_verify_room_title(self, retries=4, interval=0.4):
+        """房间标题白名单校验：命中任一征途副本标题才认为在征途房间。
+
+        房间按钮、「远征一队/二队」标签在征途/远征完全通用，无法区分；
+        只有副本标题能区分。模板必须只裁标题文字，不能带下方那条会实时
+        刷新的世界聊天通知——否则通知一变，同一征途房间也会误判成远征而
+        退出重进（实测旧模板在巨兽巢穴/雾隐秘坛房间只有 0.45）。
+        纯标题模板实测 0.96~1.0，远征房间（黑暗修道院）<0.47，阈值 0.85 有余量。
+
+        判定采用双轮确认（非对称）：
+          判定"是征途" — 任一轮命中即通过，快速放行；
+          判定"非征途" — 需两轮都未命中，中间等 0.8s 让画面稳定，
+                        避免刚入队标题未渲染/弹窗遮挡的单帧抖动造成误退。
+        """
+        titles = (
+            "zhentu-title-beast.png",    # 巨兽巢穴
+            "zhentu-title-deep-a.png",   # 深海遗迹
+            "zhentu-title-deep-b.png",   # 深海遗迹（另一渲染状态）
+            "zhentu-title-mist.png",     # 雾隐秘坛
+        )
+        for round_idx in range(2):
+            for attempt in range(retries):
+                if not self.running:
+                    return False
+                for name in titles:
+                    if self.find_template(name, 0.85):
+                        return True
+                if attempt < retries - 1:
+                    self._wait_render(interval)
+            if round_idx == 0:
+                self._wait_render(0.8)
+        return False
+
+    def zhentu_leave_wrong_room(self):
+        """误入非征途房间（远征）：返回箭头 → 确定离开 → 统一导航重进征途。
+
+        仅在「已确认是房间页 + 标题白名单未命中」时调用。
+        注意：离开队伍确认框要点「确定」(zhentu-leave-sure.png) 而不是
+        「取消」(leave-cancel.png)——取消是留在队伍用的。
+        """
+        if not self.running:
+            return False
+        if not self.click_template("zhentu-back.png"):
+            print("[征途] 未找到返回箭头，无法退出错误房间")
+            return False
+        self._wait_render(0.6)
+        if self.find_template("leave-team-confirm.png", 0.85):
+            if not self.click_template("zhentu-leave-sure.png"):
+                print("[征途] 未找到确定按钮，退出错误房间失败")
+                return False
+        self._wait_render(0.8)
+        self.zhentu_ready_waiting = False
+        self.zhentu_ready_wait_logged = False
+        print("[征途] 已离开非征途房间，重新进入征途")
+        self.zhentu_navigate_to_lobby()
+        return self.zhentu_join_team()
+
+    def zhentu_in_lobby(self):
+        """判断当前是否在历练大厅页（含征途卡片滚动区）。
+
+        不能只用「征途标题/挑战锚点」判断：刚进大厅时征途卡片在页面下方，
+        标题实测只有 0.895（卡在 0.9 阈值下）、挑战锚点 0.434，会误判成
+        「不在大厅」→ 反复导航刷「导航到历练大厅未成功」。
+
+        可靠判据：大厅页有返回箭头(zhentu-back 0.997 / return-1 0.934)，
+        基地页二者只有 0.57 / 0.52；再排除房间页（房间有准备/组队大厅/
+        开始游戏按钮，大厅没有）。
+        """
+        back = self.find_template("zhentu-back.png", 0.85) or \
+               self.find_template("return-1.png", 0.85)
+        if not back:
+            return False
+        # 房间页也有返回箭头，必须排除，否则会把房间当成大厅
+        in_room = (
+            self.find_template("expedition-ready.png", 0.9)
+            or self.find_template("zhentu-team-hall.png", 0.85)
+            or self.find_template("start-game-button.png", 0.85)
+        )
+        return not in_room
+
+    def zhentu_navigate_to_lobby(self):
+        """统一导航到历练大厅：不管当前在哪个页面都走同一条可靠路径。
+
+        基地主页的「历练大厅」是建筑标签，和历练大厅页内的同名标签是两套模板；
+        旧的 find_click_experience() 用的是页内模板，在基地主页匹配只有 0.32，
+        导致脚本卡在基地页反复上滑、刷「未找到征途卡片」。这里改为：
+          1) 若已在历练大厅（征途锚点可见）→ 直接返回 True
+          2) 否则先回基地主页：底部「基地」TAB(0.84) 或基地建筑图标
+          3) 用基地主页专用双模板点「历练大厅」建筑
+        底部 TAB 栏并非全局通用：只有基地主页/世界页有，历练大厅与房间页没有，
+        所以不能只依赖 TAB，必须配合建筑标签模板。
+        """
+        # 已在历练大厅：用返回箭头判据（征途卡片可能还在页面下方没露出）。
+        # 若同时能看到征途锚点也直接算在大厅。
+        if self.zhentu_in_lobby() or self.find_zhentu_challenge_anchor() or self.find_zhentu_title():
+            return True
+
+        # 回基地主页：优先底部「基地」TAB，再试建筑图标。
+        # 注意 zhentu-tab.png 小模板(58x78)在地面纹理上会假命中 1.0，
+        # 不能单凭它就认定在基地页；必须配合「历练大厅」建筑标签才算数。
+        base_label = self.find_template("base-lilian-hall-2.png", 0.85) or \
+                     self.find_template("base-lilian-hall-1.png", 0.85)
+        if base_label:
+            print("[征途] 识别到基地主页，准备进入历练大厅")
+        else:
+            # 不在基地主页：先用底部「基地」TAB 回基地（TAB 在 y>900 才算数）
+            tab = self.find_template("zhentu-tab.png", 0.85)
+            if tab and tab[1] - self.game_window[1] > 880:
+                self.click_first_template(["base.png", "base-2.png"])
+                time.sleep(0.6)
+
+        # 基地主页专用「历练大厅」建筑标签（双模板覆盖不同渲染状态）
+        if self.click_first_template(["base-lilian-hall-1.png", "base-lilian-hall-2.png"]):
+            time.sleep(0.8)
+            print("[征途] 已从基地主页进入历练大厅")
+            return True
+
+        # 兜底：旧导航（部分页面 experience.png 仍可命中）
+        self.find_click_base()
+        self.find_click_experience()
+        time.sleep(0.5)
+        # 关键：用「是否在大厅页」判定，而不是「征途卡片锚点是否可见」。
+        # 刚进大厅卡片在下方没露出时，锚点看不到但人已经在大厅了。
+        ok = self.zhentu_in_lobby() or bool(
+            self.find_zhentu_challenge_anchor() or self.find_zhentu_title())
+        if not ok:
+            print("[征途] 导航到历练大厅未成功")
+        return ok
+
+    def zhentu_join_team(self):
+        """寰球征途入口链路：挑战 → 组队大厅 → 快速加入（不点副本选择、不出票）。"""
+        for _ in range(8):
+            if not self.running:
+                return False  # ESC 停止：立刻退出，不再滚动/点击
+            if self.find_click_zhentu_challenge():
+                break
+            self.scroll_zhentu_toward_challenge()
+        else:
+            print("[征途] 滚动 8 次仍未找到征途挑战按钮")
+            return False
+        if not self.running:
+            return False
+        time.sleep(1.2)
+        if not self._wait_zhentu_team_hall():
+            print("[征途] 未找到组队大厅按钮")
+            return False
+        time.sleep(0.8)
+        if not self._wait_click_template("expedition-fast-join.png"):
+            print("[征途] 未找到快速加入按钮")
+            return False
+        self.expedition_in_team_max_time = time.time() + self.wait_time
+        # 新进队：清掉上一队的"已准备"等待状态
+        self.zhentu_ready_waiting = False
+        self.zhentu_ready_wait_logged = False
+        print("[征途] 已点击组队大厅 → 快速加入")
+        return True
+
+    def zhentu_handle_team_state(self):
+        """征途队伍页：只点准备/重加，绝不点「开始游戏」（房主会消耗门票）。"""
+        # 已准备("取消准备"按钮，模板实测 0.99~1.0)：进入等待状态，只记录不重复点。
+        if self.find_template("zhentu-cancel-ready.png", threshold=0.9):
+            if not self.zhentu_ready_waiting:
+                self.zhentu_ready_waiting = True
+                self.zhentu_ready_wait_logged = False
+                self.expedition_in_team_max_time = time.time() + self.wait_time
+                print("[征途] 已准备，等待其他玩家进队...")
+            return
+        ready = self.find_template("expedition-ready.png", threshold=0.9)
+        if ready:
+            self.click(*ready)
+            print("[征途] 已点击准备")
+            self.zhentu_ready_waiting = True
+            self.zhentu_ready_wait_logged = False
+            self.expedition_in_team_max_time = time.time() + self.wait_time
+            return
+        # 征途房间该按钮实测恒为 0.899~0.900，阈值 0.9 会漏判导致房主状态空转；
+        # 大厅页仅 0.33~0.38，放宽到 0.85 不会误命中。
+        if self.find_template("start-game-button.png", threshold=0.85):
+            print("[征途] 检测到开始游戏(当前为房主)，改走组队大厅快速加入")
+            self.zhentu_ready_waiting = False
+            self.zhentu_rejoin_hall()
+            return
+        if time.time() > self.expedition_in_team_max_time:
+            print("[征途] 等待超过最大时间，重试快速加入")
+            self.zhentu_ready_waiting = False
+            self.zhentu_rejoin_hall()
 
     def find_expedition_difficulty(self):
         """判断能否发现远征困难按钮"""
@@ -2843,7 +3218,46 @@ class GameBot:
                 self.find_click_expedition_ready()
                 self.find_click_sure()
 
+    def handle_expedition_team_state(self):
+        """远征/寰球征途共用的队伍页处理：秒退、继续、清人、精英标注、血量100。
+
+        只处理已进入队伍页之后的状态；导航与快速加入由各模式自己负责。
+        返回 True 表示已秒退/退出，主循环应 continue。
+        """
+        expedition_exit_button = self.find_expedition_exit()
+        if not expedition_exit_button:
+            return False
+        if self.quick_exit:
+            self.force_click_stop()
+            self.find_click_exit()
+            self.click(*expedition_exit_button)
+            self.find_click_sure()
+            return True
+        self.find_click_expedition_continue()
+        self.find_click_close()
+        # 一个人就退出
+        vice_captain_tag = self.find_expedition_vice_captain_tag()
+        if vice_captain_tag:
+            self.click(*expedition_exit_button)
+            self.find_click_sure()
+            return False
+        elite_tag = self.find_expedition_elite_tag()
+        if elite_tag:
+            # y轴向下100个像素
+            self.click(elite_tag[0], elite_tag[1] + 100)
+            time.sleep(0.1)
+            self.find_click_start_challenge()
+        expedition_healths = self.find_expedition_health_100s()
+        if len(expedition_healths) == 1:
+            self.click(expedition_healths[0][0], expedition_healths[0][1] - 100)
+            time.sleep(0.1)
+            self.find_click_start_challenge()
+        return False
+
     def _handle_esc(self):
+        # 幂等：ESC 可能被多个监听回调/GUI 停止同时触发，只处理一次
+        if not self.running:
+            return
         print("检测到ESC键，正在停止脚本...")
         self.running = False
         self.step_event.set()
@@ -2919,6 +3333,11 @@ class GameBot:
 
         # 启动时确保窗口尺寸；找不到则稍后由下方 find_game_window 重试
         self.resize_game_window()
+        # resize 后首帧常是旧画面/黑屏/过渡态，立即判定会全部落空，
+        # 征途模式会误走「其它页面」→ 在基地页滚卡片刷「未找到征途卡片」。
+        # 等待画面稳定并丢弃缓存截图，再进主循环。
+        self._screenshot_bgr = None
+        self._wait_render(0.8)
 
         # timestamp = time.time()
         while self.running:
@@ -3338,6 +3757,108 @@ class GameBot:
                     continue
                 # 检查当前页面是否在卡关页面
                 self.find_click_card()
+            # 寰球征途 (mode=6)：挑战 → 组队大厅 → 快速加入，进队后只点准备。
+            # 绝不点「开始游戏」：房主开始会消耗团队门票，也就是「出票」。
+            # 检测到开始游戏说明当前是房主，重新走组队大厅快速加入别人的队伍。
+            if self.mode == 6:
+                # 最高优先级：若出现「离开队伍」确认框，点取消留在队伍。
+                # 否则弹窗遮罩会让下方所有房间判定失败，进而误走"其它页面"分支
+                # 又点返回箭头，形成"自动退队→卡死"的死循环。
+                if self.find_click_leave_team_cancel():
+                    continue
+
+                # 已准备后的等待阶段：只安静等待，不再跑任何房间判定/入口链路。
+                # 之前点完准备立刻回主循环重新判定，任一帧按钮状态落空就会误判
+                # "其它页面"→去历练大厅上滑刷卡片。等待期间只要房间还在就不动。
+                if self.zhentu_ready_waiting:
+                    # 变房主（开始游戏 0.85）→ 退出等待，重加；绝不点开始。
+                    if self.find_template("start-game-button.png", 0.85):
+                        self.zhentu_ready_waiting = False
+                        print("[征途] 检测到房主状态(开始游戏)，重新组队大厅快速加入")
+                        self.zhentu_rejoin_hall()
+                        continue
+                    # 房间仍在（组队大厅按钮或「取消准备」）：只打印等待日志。
+                    # 注意不能用 return-1.png：它在大厅也匹配 0.93，会误判为仍在房间。
+                    in_room = (
+                        self.find_template("zhentu-team-hall.png", 0.85)
+                        or self.find_template("zhentu-cancel-ready.png", 0.9)
+                        or self.find_template("expedition-ready.png", 0.9)
+                    )
+                    if in_room and time.time() <= self.expedition_in_team_max_time:
+                        if not self.zhentu_ready_wait_logged:
+                            remain = int(self.expedition_in_team_max_time - time.time())
+                            print(f"[征途] 已准备，等待其他玩家（最多再等 {remain} 秒）")
+                            self.zhentu_ready_wait_logged = True
+                        self._wait_render(1.0)
+                        continue
+                    # 离开房间或等待超时：退出等待，回到正常判定
+                    self.zhentu_ready_waiting = False
+                    print("[征途] 等待结束，重新检测房间状态")
+
+                # 注意：征途分支绝不调用 find_click_dont_battle_return()。
+                # 那是远征模式用来退出误入的环球队伍的，return-1.png 在征途
+                # 房间页匹配高达 0.93~0.98，一点就弹「离开队伍」确认框。
+
+                # 房主状态（队友退光后自动变房主）：征途房间「开始游戏」按钮模板
+                # 实测分数恒为 0.899~0.900，卡在 0.9 阈值下方会永远判不中，
+                # 导致误判为"其它页面"跑去大厅刷「未找到征途卡片」。阈值留余量用 0.85；
+                # 大厅页该模板仅 0.33~0.38，不会误判。检测到房主就重新走组队大厅
+                # → 快速加入，绝不点「开始游戏」（房主点它=出票）。
+                if self.find_template("start-game-button.png", 0.85):
+                    # 房间按钮通用，误入远征房间时也会出现「开始游戏」。
+                    # 先用副本标题白名单确认，非征途房间直接退出重进，
+                    # 避免在远征房间反复重加（不出票但会一直打错副本）。
+                    if not self.zhentu_verify_room_title():
+                        print("[征途] 房间标题非征途副本，疑似误入远征，退出重进")
+                        self.zhentu_leave_wrong_room()
+                        continue
+                    print("[征途] 检测到房主状态(开始游戏)，重新组队大厅快速加入")
+                    self.zhentu_rejoin_hall()
+                    continue
+
+                # 组队大厅弹窗还开着：补点快速加入
+                if self.find_template("expedition-fast-join.png", 0.9):
+                    self.find_click_expedition_fast_join()
+                    self.expedition_in_team_max_time = time.time() + self.wait_time
+                    continue
+
+                # 征途房间页（准备/组队大厅）：只准备，不出票。
+                # 注意不能用 return-1.png(返回箭头) 兜底：它在历练大厅也匹配 0.93，
+                # 会把大厅误判成房间，堵死入口链路。
+                if (
+                    self.find_template("expedition-ready.png", 0.9)
+                    or self.find_template("zhentu-team-hall.png", 0.85)
+                    or self.find_template("expedition-team-hall.png", 0.7)
+                ):
+                    # 房间按钮、队伍标签在征途/远征完全通用，只有副本标题能区分。
+                    # 被踢出后快速加入可能落到远征房间：白名单未命中就退出重进。
+                    if not self.zhentu_verify_room_title():
+                        print("[征途] 房间标题非征途副本，疑似误入远征，退出重进")
+                        self.zhentu_leave_wrong_room()
+                        continue
+                    self.find_click_expedition_continue()
+                    self.find_click_close()
+                    self.zhentu_handle_team_state()
+                    continue
+
+                # 已在历练大厅页（返回箭头判据）或征途卡片锚点可见 → 走入口链路。
+                # 不能只用卡片锚点：刚进大厅征途卡片在页面下方没露出，标题只有
+                # 0.895 会漏判，导致已在厅内却反复导航刷「导航未成功」。
+                if self.zhentu_in_lobby() or self.find_zhentu_challenge_anchor() or self.find_zhentu_title():
+                    self.zhentu_join_team()
+                    continue
+
+                # 其它页面：绝不在这里点返回箭头——房间页点它会弹「离开队伍」
+                # 确认框导致卡死。统一走 zhentu_navigate_to_lobby()：
+                # 先回基地主页，再用基地专用「历练大厅」模板进入，避免卡在基地页
+                # 反复上滑刷「未找到征途卡片」。
+                # 关键：只有确认进入历练大厅(join 前 nav 成功)才走入口链路；
+                # 否则在错误页面滚卡片只会一直刷「未找到征途卡片」，先重试导航。
+                if not self.zhentu_navigate_to_lobby():
+                    continue
+                self.zhentu_join_team()
+                continue
+
             if self.mode in [2, 3]:
 
                 # 有可能进入环球队伍
@@ -3355,48 +3876,8 @@ class GameBot:
                     self.swipe_up(200)
                     self.find_click_expedition_challenge()
                 else:
-                    expedition_exit_button = self.find_expedition_exit()
-                    if expedition_exit_button:
-                        # 是否秒退
-                        if self.quick_exit:
-
-                            # stop_button = self.find_stop()
-                            # if stop_button:
-                            #     self.click(*stop_button)
-                            self.force_click_stop()
-                            self.find_click_exit()
-                            self.click(*expedition_exit_button)
-                            self.find_click_sure()
-                            continue
-
-                        self.find_click_expedition_continue()
-                        self.find_click_close()
-                        # 一个人就退出
-                        vice_captain_tag = self.find_expedition_vice_captain_tag()
-                        # personnel_count = 1")
-                        if vice_captain_tag:
-                            # print("发现人走光")
-                            self.click(*expedition_exit_button)
-                            self.find_click_sure()
-                        else:
-                            elite_tag = self.find_expedition_elite_tag()
-                            if elite_tag:
-                                # y轴向下100个像素
-                                elite_tag = (elite_tag[0], elite_tag[1] + 100)
-                                self.click(*elite_tag)
-                                time.sleep(0.1)
-                                self.find_click_start_challenge()
-                            expedition_healths = self.find_expedition_health_100s()
-                            if len(expedition_healths) == 1:
-                                expedition_health = expedition_healths[0]
-                                # y轴向上100个像素
-                                expedition_health = (
-                                    expedition_health[0],
-                                    expedition_health[1] - 100,
-                                )
-                                self.click(*expedition_health)
-                                time.sleep(0.1)
-                                self.find_click_start_challenge()
+                    if self.handle_expedition_team_state():
+                        continue
                 if self.mode == 2:
                     in_normal = self.find_expedition_normal()
                     if not in_normal:
@@ -3489,6 +3970,10 @@ class GameBotGUI:
         # 加载保存的配置
         self.load_config()
 
+        # 启动时轮转日志：上一份转存为 bot.log.1，本次写入全新的 bot.log。
+        # 必须在 _redirect_output 之前，否则新进程会先把旧日志追加进去。
+        rotate_log_file()
+
         # 重定向print输出到控制台
         self._redirect_output()
 
@@ -3510,7 +3995,7 @@ class GameBotGUI:
                     self.game_title_var.set(game_title)
                     # 加载模式
                     mode = config.get("mode", "环球")
-                    if mode in ["环球", "主线", "深渊挑战", "元素试炼", "普通远征"]:
+                    if mode in ["环球", "主线", "深渊挑战", "元素试炼", "普通远征", "寰球征途"]:
                         self.mode_var.set(mode)
                     # 加载消费模式
                     rich_mode = config.get("rich_mode", 0)
@@ -3623,7 +4108,7 @@ class GameBotGUI:
         self.mode_combo = ttk.Combobox(
             self.root,
             textvariable=self.mode_var,
-            values=["环球", "主线", "深渊挑战", "元素试炼", "普通远征"],
+            values=["环球", "主线", "深渊挑战", "元素试炼", "普通远征", "寰球征途"],
             width=15,
             state="readonly",
         )
@@ -3855,6 +4340,12 @@ class GameBotGUI:
         )
         self.resize_btn.pack(side=tk.LEFT, padx=10)
 
+        # 导出日志按钮
+        self.export_log_btn = ttk.Button(
+            button_frame, text="导出日志", command=self.export_log, width=15
+        )
+        self.export_log_btn.pack(side=tk.LEFT, padx=10)
+
         # 退出按钮
         self.quit_btn = ttk.Button(
             button_frame, text="退出", command=self.quit_app, width=15
@@ -3934,9 +4425,35 @@ class GameBotGUI:
     def _redirect_output(self):
         """重定向print输出到控制台文本框，并写入bot.log"""
         self._stdout_redirector = OutputRedirector(
-            self.console_text, max_lines=100, log_file="bot.log"
+            self.console_text, max_lines=100, log_file=LOG_FILE
         )
         sys.stdout = self._stdout_redirector
+
+    def export_log(self):
+        """把当前运行日志另存到用户选择的位置，便于发给作者排查。"""
+        if not os.path.isfile(LOG_FILE) or os.path.getsize(LOG_FILE) == 0:
+            messagebox.showinfo("导出日志", "当前还没有运行日志，请先启动一次脚本。")
+            return
+
+        default_name = "运行日志_%s.log" % time.strftime("%Y%m%d_%H%M%S")
+        save_path = filedialog.asksaveasfilename(
+            title="导出运行日志",
+            defaultextension=".log",
+            initialfile=default_name,
+            filetypes=[("日志文件", "*.log"), ("所有文件", "*.*")],
+        )
+        if not save_path:  # 用户取消
+            return
+        try:
+            shutil.copyfile(LOG_FILE, save_path)
+            # 若存在上一份运行日志，提示用户可一并导出
+            tail = ""
+            if os.path.isfile(LOG_BACKUP):
+                tail = "\n\n提示：同目录还有上一份日志 %s，如需也一并发送可再次导出。" % LOG_BACKUP
+            messagebox.showinfo("导出日志", "日志已导出到：\n%s%s" % (save_path, tail))
+            self.status_var.set("日志已导出")
+        except OSError as exc:
+            messagebox.showerror("导出日志", "导出失败：%s" % exc)
 
     def on_mode_changed(self, event):
         """模式选择事件，控制土豪/穷B单选框和秒退选项显示"""
@@ -3988,12 +4505,16 @@ class GameBotGUI:
             # 获取界面参数
             game_title = self.game_title_var.get()
             mode_text = self.mode_var.get()
-            mode_map = {"环球": 0, "主线": 1, "普通远征": 2, "深渊挑战": 4, "元素试炼": 5}
+            mode_map = {"环球": 0, "主线": 1, "普通远征": 2, "深渊挑战": 4, "元素试炼": 5, "寰球征途": 6}
             mode = mode_map.get(mode_text, 0)
             max_battle_count = self.max_battle_count_var.get()
             battle_time = self.battle_time_var.get()
             rich_mode = self.rich_mode_var.get()
             quick_exit = self.quick_exit_var.get()
+            # 寰球征途只走组队大厅快速加入：不出票、不秒退，避免旧配置残留影响
+            if mode == 6:
+                rich_mode = 0
+                quick_exit = False
             # 指定好友仅环球 + 土豪出票有效
             friend_invite_enabled = bool(
                 self.friend_invite_var.get() and mode == 0 and rich_mode == 0
