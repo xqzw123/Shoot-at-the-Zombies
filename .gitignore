@@ -142,6 +142,7 @@ out/
 
 screenshots/
 *.log
+*.log.*
 游戏机器人.spec
 keys/
 templates_decrypted/

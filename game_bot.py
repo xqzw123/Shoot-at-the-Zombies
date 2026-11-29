@@ -301,6 +301,10 @@ class GameBot:
         # 用状态而非死等时间（倒计时约10秒，死等8秒会在弹窗出现前误判为不在深渊页）。
         self.abyss_pending_battle = False
         self.abyss_pending_since = 0
+        # 4选2 卡住降级：弹球衍生技能会弹「3选1 + 0/1确定」而非标准 4选2，
+        # 此时读不到 0/2、4个卡位只有±195两张卡有效。连续 N 轮完全无效就改走 3选1。
+        self.abyss_stuck_rounds = 0
+        self.abyss_pick_one_fallback = False
 
         # 征途：点准备后进入"等待其他玩家"状态。等待期间主循环只打印等待日志，
         # 不再跑房间判定/入口链路，避免按钮状态短暂落空时误去大厅上滑刷卡片。
@@ -1269,18 +1273,16 @@ class GameBot:
         """4选2：卡位图标中心相对「选择技能」锚点（542x1010 实测）。"""
         return [(-195, 151), (-65, 151), (65, 151), (195, 151)]
 
-    def _card_offsets_3_icon(self):
-        """3选1：图标中心相对锚点（元素试炼布局，供 band_roi=False 使用）。"""
-        return [(-150, 278), (0, 278), (150, 278)]
-
     def _card_offsets_3_band_icon(self):
-        """环球/主线 3选1 转盘：带状 ROI 中心，兼容翻牌前/后两套布局。
+        """3选1 全模式通用：带状 ROI 中心，兼容小卡/大卡两套布局。
 
-        实测(锚点 ay=270)：翻牌前小卡图标 y≈546(+276)，翻牌后大卡上移到 y≈480(+210)。
-        旧版固定 +278 只覆盖前者，翻牌后三张全部识别失败；且 ROI 宽仅 130px，
-        小于 1.0 缩放的大模板(128~142px)被整体跳过，只剩小图标乱匹配。
-        这里把中心放在两档中间 +243，配 half_h=115 覆盖 y≈398~628；
-        x 用 ±165（实测三张图标中心 98/278/461，ax≈280），配 half_w=95 完整罩住大卡。
+        实测两套（锚点均为「选择技能」标题中心）：
+          小卡：锚点 ay≈195，图标中心 y≈+278（翻牌前 / 元素专属三选一）
+          大卡：锚点 ay≈275，图标中心 y≈+205（翻牌后 / 局内升级三选一）
+        旧版元素试炼写死 ±150/+278，遇到大卡(锚点275)时三张全部落空 →
+        rank 全 999 → 只能按默认顺序盲点卡位0（2026-11-29 实测空转 3 分钟）。
+        这里把中心放在两档之间 +243，配 half_h=115 覆盖 y≈+128~+358，两套都罩住；
+        x 用 ±165、half_w=95（实测三张图标中心 98/278/461，ax≈280），大卡小卡均完整覆盖。
         """
         return [(-165, 243), (0, 243), (165, 243)]
 
@@ -1412,11 +1414,14 @@ class GameBot:
             print(f"[OCR] 初始化失败，衍生名识别不可用: {e}")
             return None
 
-    def _ocr_card_derivative(self, img, cx, cy, half_w=70, top=-130, bottom=-100):
+    def _ocr_card_derivative(self, img, cx, cy, half_w=70, top=-145, bottom=-95):
         """读卡顶标题栏的衍生技能名（如「伤害增幅」「轰炸增伤」）。
 
-        3选1 卡片标题栏在图标中心上方约 103~130px；标题字小且有描边，
+        3选1 卡片标题栏在图标中心上方约 103~132px；标题字小且有描边，
         直接 OCR 原图会漏，放大 4 倍后实测可稳定识别（置信度≈0.80）。
+        上下沿必须留余量：旧的 -130/-100 只有 30px 高，实测会切掉标题上下边缘，
+        读成「伤舍增幅」「小泰蒸发土器」「小泰发王器」甚至读空；
+        放宽到 -145/-95（50px）后同一批截图全部读对。
         失败返回空串，调用方会回退到读效果描述的老逻辑。
         """
         engine = self._get_ocr_engine()
@@ -1726,6 +1731,41 @@ class GameBot:
         else:
             self.click(sx, sy, human_like=False)
 
+    def _fallback_pick_one_from_abyss(self, tag, img, ax, ay):
+        """4选2 卡住后的降级：处理「3选1 + 0/1确定」的弹球衍生技能弹窗。
+
+        实测该弹窗：标题仍在画面中部(y≈400)，但三张卡沿用 4选2 的小图标
+        布局(图标偏移 ±195, y=+151)，底部是「0/1确定」(约 y=+410)。
+        用标准 3选1 的 band 偏移(+243/+345)会全部点空，所以这里独立处理。
+        选一张优先级最高的卡 → 点确定。
+
+        锚点沿用 4选2 已匹配到的正确标题位置（实测全图最高就是真标题，
+        无需重定位）——之前误以为锚点错，是因为裁剪客户区时截错了区域。
+        """
+        fresh = self.take_screenshot(force_new=True)
+        if fresh is None:
+            fresh = img
+        # 三卡图标中心：沿用 4选2 的小图标偏移（实测 ±195,y+151 三张全中）
+        icon_centers = [(ax + dx, ay + 151) for dx in (-195, 0, 195)]
+        preferred = self._preferred_skill_slots(
+            fresh, icon_centers, scale=self.SKILL_TPL_SCALE,
+            use_ocr=self._need_skill_ocr(), do_capture=True,
+        )
+        slot = preferred[0] if preferred else 0
+        cx, cy = icon_centers[slot]
+        self._click_client(cx, cy, press_delay=0.12)
+        time.sleep(0.4)
+        print(
+            f"[{tag}选技能·降级3选1] 锚点({ax},{ay}) 点卡位{slot} "
+            f"客户区({cx},{cy}) 优先顺序={preferred}"
+        )
+        # 点底部「0/1确定」→「1/1确定」提交
+        confirm_cx, confirm_cy = ax - 8, ay + 410
+        self._click_client(confirm_cx, confirm_cy, press_delay=0.12)
+        time.sleep(0.4)
+        print(f"[{tag}选技能·降级3选1] 点确定 客户区({confirm_cx},{confirm_cy})")
+        return (ax, ay)
+
     def find_click_skill_abyss(self, anchor=None, tag="深渊", choose_threshold=None):
         """深渊/元素试炼共用的 4选2 选技能（按技能优先级选卡）。
 
@@ -1807,14 +1847,32 @@ class GameBot:
             )
         else:
             print(f"[{tag}选技能] 本轮仍不足2张({count})，下轮再试 {picked}")
+            # 4选2 卡住降级：弹球衍生技能会弹「3选1 + 0/1确定」而非标准 4选2。
+            # 特征：读不到 0/2（count=0）且点击4个卡位全部无效果——三张卡只在
+            # ±195 两个位置，±65 点空，而「0/1」被当成「0/2」读成 0。
+            # 连续 2 轮如此就改走 3选1，避免无限空转几十秒卡死。
+            all_ineffective = bool(picked) and all(p[1] == "无效果" for p in picked)
+            if count == 0 and all_ineffective:
+                self.abyss_stuck_rounds += 1
+                if self.abyss_stuck_rounds >= 2:
+                    print(
+                        f"[{tag}选技能] 4选2连续{self.abyss_stuck_rounds}轮点击无效，"
+                        f"疑似弹球衍生「3选1」弹窗，降级走3选1流程"
+                    )
+                    self.abyss_pick_one_fallback = True
+                    self.abyss_stuck_rounds = 0
+                    self._fallback_pick_one_from_abyss(tag, img, ax, ay)
+            else:
+                # 有任一卡位生效/读到张数 → 标准 4选2 正常，清掉卡住计数
+                self.abyss_stuck_rounds = 0
         return (ax, ay)
 
-    def find_click_skill_pick_one(self, tag="选技能", choose_threshold=0.8,
-                                  band_roi=True):
+    def find_click_skill_pick_one(self, tag="选技能", choose_threshold=0.8):
         """3选1 统一逻辑：卡位 ROI 按技能优先级排序，点排序第一的卡（点即生效）。
 
-        band_roi=True(环球/主线)：用带状 ROI 罩住转盘翻牌前/后两套布局，只匹配大模板；
-        band_roi=False(元素试炼)：沿用旧的 ±150/+278 点位与默认 ROI，行为不变。
+        卡位一律用带状 ROI（±165 / +243，half 95x115），小卡与大卡两套布局共用一套点位，
+        不再区分模式——元素试炼同样会遇到局内升级的大卡三选一（锚点 y≈275、图标 +205），
+        写死小卡的 +278 会让三张卡全部识别失败。
 
         翻牌判断：等三张卡都识别出来再比优先级，总等待封顶 PICK_ONE_FLIP_WAIT(2s)。
         正常翻牌≈0.6s 就三张全中立即 break；翻牌动画慢时最长等 2s，
@@ -1825,9 +1883,10 @@ class GameBot:
         flip_sleep = self.PICK_ONE_FLIP_INTERVAL
         # 帧数保险由时间上限推导：单帧≈识别0.11s+间隔0.2s≈0.31s，向上取整再留2帧余量
         max_frames = max(6, int(max_wait / (flip_sleep + self.PICK_ONE_FRAME_BUDGET)) + 2)
-        offsets = self._card_offsets_3_band_icon() if band_roi else self._card_offsets_3_icon()
-        roi_half = (95, 115) if band_roi else None
-        min_tpl_side = 60 if band_roi else 0
+        offsets = self._card_offsets_3_band_icon()
+        roi_half = (95, 115)
+        min_tpl_side = 60
+        icon_hits = 0
         t0 = time.monotonic()
         deadline = t0 + max_wait
         for attempt in range(max_frames):
@@ -1851,6 +1910,7 @@ class GameBot:
             )
             any_hit = [d for d in detail if d[1] < 999]
             hit_count = len(any_hit)
+            icon_hits = max(icon_hits, hit_count)
             elapsed = time.monotonic() - t0
             # 三张都翻开了 → 可以完整比较优先级
             if hit_count >= 3:
@@ -1862,12 +1922,9 @@ class GameBot:
             time.sleep(min(flip_sleep, max(0.0, deadline - time.monotonic())))
 
         elapsed = time.monotonic() - t0
-        if not any_hit:
-            # 三张全未识别才算异常，存一张供事后定位。"没有优先技能"是正常局面，不存图。
-            self._save_skill_debug(img, tag, ax, ay, suffix="unrecognized")
 
         # 最终决策：带 OCR 的衍生排序 + 可选采集截图
-        # use_derivative_name 与 band_roi 解耦：元素 3选1 与环球/主线都读卡顶衍生名
+        # use_derivative_name 恒开：衍生名既能细分偏好，也能在大图衍生卡（图标模板打不到）时反查大类
         preferred, detail = self._preferred_skill_slots(
             img, icon_centers, scale=self.SKILL_TPL_SCALE_PICK_ONE,
             return_detail=True, roi_half=roi_half, min_tpl_side=min_tpl_side,
@@ -1875,12 +1932,16 @@ class GameBot:
             use_derivative_name=True,
         )
         any_hit = [d for d in detail if d[1] < 999]
+        if not any_hit:
+            # 图标与 OCR 双双失败才算异常；此时才存图，避免大图衍生卡每轮刷诊断截图
+            self._save_skill_debug(img, tag, ax, ay, suffix="unrecognized")
+
         slot = preferred[0]
         cx, cy = click_centers[slot]
         self._click_client(cx, cy, press_delay=0.12)
         time.sleep(0.3)
         chosen = next((d[3] for d in detail if d[0] == slot), "?")
-        print(f"[{tag}] 3选1 翻牌{len(any_hit)}/3 等待{elapsed:.2f}s 优先顺序={preferred} → 点卡位{slot}({chosen}) 客户区({cx},{cy})")
+        print(f"[{tag}] 3选1 翻牌{icon_hits}/3 识别{len(any_hit)}/3 等待{elapsed:.2f}s 优先顺序={preferred} → 点卡位{slot}({chosen}) 客户区({cx},{cy})")
         return (ax, ay)
 
     def _save_skill_debug(self, img, tag, ax, ay, suffix=""):
@@ -1905,7 +1966,11 @@ class GameBot:
     def find_click_skill_element(self):
         """元素试炼选技能：前5轮4选2、第6轮起3选1；一律按技能优先级。
         两种布局靠"选择技能"标题中心 y 区分（客户区）：
-          4选2 标题中心 y≈342；3选1 标题中心 y≈205
+          4选2 标题中心 y≈342；3选1 小卡 y≈195 / 大卡 y≈275
+        分界取 310（3选1 大卡 275~279 与 4选2 342 之间，实测差距 63px）——
+        旧的 280 只差 1px，火焰帧抖动就会把大卡三选一翻进 4选2 分支。
+        不拿底部「x/2」确定按钮做判据：弹球衍生弹窗是「0/1确定」，与 0/2 模板
+        分到 0.84，比阈值 0.90 低一点点，靠它判定反而会把 0/1 弹窗误判成 4选2。
         标题模板火焰动画帧会导致匹配分波动，阈值取 0.55。
         """
         img = self.take_screenshot(force_new=True)
@@ -1915,10 +1980,10 @@ class GameBot:
         if not client_anchor:
             return None
         ax, ay = client_anchor
-        if ay > 280:
+        if ay >= 310:
             # 4选2：与深渊同一套优先级+按钮张数逻辑（火焰标题用 0.55）
             return self.find_click_skill_abyss(tag="元素", choose_threshold=0.55)
-        return self.find_click_skill_pick_one(tag="元素", choose_threshold=0.55, band_roi=False)
+        return self.find_click_skill_pick_one(tag="元素", choose_threshold=0.55)
 
     def find_click_skill(self):
         """选技能总入口：所有模式统一按技能优先级选卡。"""
@@ -2041,6 +2106,82 @@ class GameBot:
     def find_click_experience(self):
         """判断能否点击历练按钮"""
         self.click_template("experience.png")
+
+    # ==================== 启动通用归位（所有模式共用）====================
+    # 用户可能在任意界面开启任意模式（核心试炼页 / 历练大厅 / 元素塔页 /
+    # 征途房间等），而各模式导航只覆盖有限起点。启动时统一点左下角返回箭头
+    # 一路回到「无返回按钮」的基地主页，再走各模式原有流程，保证起点确定。
+
+    def find_back_button(self, img=None):
+        """识别左下角返回箭头，返回屏幕坐标；没有则返回 None。
+
+        双模板覆盖两种背景：
+          back-universal.png      — 深色圆底（历练大厅/元素塔页/征途房间）
+          back-universal-dark.png — 橙黄底（核心试炼详情页）
+        实测左下角命中：图1 1.000、图2 1.000、图3 0.946、征途房间 0.962。
+        必须加位置约束 x<110 且 y>880：选技能弹窗(0.609)、基地主页(0.615)
+        的误匹配都不在左下角，会被排除；基地主页因此成为可靠归位终点。
+        """
+        if img is None:
+            img = self.take_screenshot(force_new=True)
+        if img is None:
+            return None
+        best = None
+        for name in ("back-universal.png", "back-universal-dark.png"):
+            tpl = self.template_cache.get(name)
+            if tpl is None:
+                tpl = cv2.imread(os.path.join(self.template_dir, name))
+                if tpl is None:
+                    continue
+                self.template_cache[name] = tpl
+            th, tw = tpl.shape[:2]
+            if th > img.shape[0] or tw > img.shape[1]:
+                continue
+            res = cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED)
+            _, score, _, loc = cv2.minMaxLoc(res)
+            cx, cy = loc[0] + tw // 2, loc[1] + th // 2
+            if score >= 0.8 and cx < 110 and cy > 880:
+                if best is None or score > best[0]:
+                    best = (score, cx, cy)
+        if not best:
+            return None
+        if self.game_window:
+            return (self.game_window[0] + best[1], self.game_window[1] + best[2])
+        return (best[1], best[2])
+
+    def reset_to_home_on_start(self, max_steps=8):
+        """启动归位：一路点左下角返回箭头回到基地主页，再走模式流程。
+
+        仅在脚本启动时调用一次；运行中仍由各模式自己的状态机接管，
+        不干扰战斗/选技能/结算窗口。
+
+        征途/远征房间也有左下角返回箭头，点它会弹「离开队伍」确认框；
+        启动时遇到就点「确定」继续退出（重新启动本就意味着重新开始）。
+        """
+        for step in range(max_steps):
+            if not self.running:
+                return False
+            img = self.take_screenshot(force_new=True)
+            if img is None:
+                return False
+            # 房间页点返回会弹确认框：点「确定」继续退出，否则卡住归位链
+            if self.find_template("leave-team-confirm.png", 0.85):
+                if self.click_template("zhentu-leave-sure.png"):
+                    print("[归位] 确认离开队伍，继续返回")
+                    self._wait_render(0.5)
+                    continue
+            pos = self.find_back_button(img)
+            if not pos:
+                if step == 0:
+                    print("[归位] 无返回按钮，已在基地主页，直接进入模式流程")
+                else:
+                    print(f"[归位] 已回到基地主页（共返回 {step} 次）")
+                return True
+            self.click(*pos)
+            print(f"[归位] 点返回箭头({pos[0]},{pos[1]})，第 {step+1} 次")
+            self._wait_render(0.5)
+        print("[归位] 达到最大返回次数，停止归位")
+        return False
 
     # ==================== 深渊挑战模式 (mode=4) ====================
     # 导航路径: 首页 -> 基地 -> 历练大厅 -> 深渊挑战页 -> 挑战 -> 战斗 -> 结算 -> 回深渊页
@@ -3024,6 +3165,10 @@ class GameBot:
 
         多人邀请列表下每个人一行、各有一个接受按钮，find_template 只返回
         最高分的那个会点错人，故这里用 matchTemplate + 非极大值去重。
+
+        两条邀请真实截图实测（542x1010）：按钮 66x38，行距 107px，
+        每个按钮 0.9+ 命中像素只有 1 个点。故 20px 聚类阈值足够合并
+        「同一按钮的相邻像素」，又远小于 107px 行距，绝不会把两行合并。
         """
         template = self.template_cache.get("accept-invite.png")
         if template is None:
@@ -3048,16 +3193,33 @@ class GameBot:
         return points
 
     def _ocr_inviter_rows(self, img):
-        """全屏 OCR，返回所有可能的邀请人 (归一化名, 原文, 客户区 y)。
+        """读「组队邀请」弹窗里的邀请人，返回 (归一化名, 原文, 客户区 y)。
 
         与 `_ocr_inviter_name`（只弹窗上半部分）不同：多人列表可能占满弹窗，
-        好友排在第 2/3 行时旧 ROI 读不到。过滤掉关卡/按钮/数值等功能文字。
+        好友排在第 2/3 行时旧 ROI 读不到。
+
+        关键：优先只 OCR「接受」按钮所在的行带（按钮 y ±70）。多人邀请列表
+        每行一个接受按钮，该行带已覆盖昵称/战力/关卡。全屏 OCR 在两条邀请的
+        实测图上会多读 8 条无关文字（顶部标题「向僵尸开炮」、队友名「牛油果」、
+        底部 TAB「角色/核心/战斗/商城/军团/征途」），既慢又可能让
+        `_mutual_decide_role` 把队友名误判成邀请人。无按钮时回退全屏。
         """
         engine = self._get_ocr_engine()
         if engine is None or img is None:
             return []
+        h, w = img.shape[:2]
+        y_off = 0
+        roi = img
+        buttons = self._find_accept_buttons(img)
+        if buttons:
+            ys = [b[1] for b in buttons]
+            y1 = max(0, min(ys) - 70)
+            y2 = min(h, max(ys) + 70)
+            if y2 - y1 >= 40:
+                roi = img[y1:y2, 0:w]
+                y_off = y1
         try:
-            result, _ = engine(img)
+            result, _ = engine(roi)
         except Exception:
             return []
         rows = []
@@ -3076,16 +3238,32 @@ class GameBot:
             if not re.search(r"[\u4e00-\u9fa5]", norm) or len(norm) > 16:
                 continue
             ys = [p[1] for p in item[0]]
-            cy = (min(ys) + max(ys)) / 2
+            cy = (min(ys) + max(ys)) / 2 + y_off
             rows.append((norm, text, cy))
         return rows
+
+    def _invite_row_tolerance(self, buttons):
+        """按实测行距推导昵称↔接受按钮的 y 配对容差。
+
+        两条邀请真实截图实测：同一行昵称与按钮 y 差 4.5px；相邻行按钮中心
+        间距 107px（接受 247/354、拒绝 294/401 均为 107）。取最小行距的 1/3
+        作容差，既远大于同行误差，又不会跨行配错；单行邀请无行距时回退 35px。
+        """
+        if len(buttons) >= 2:
+            ys = sorted(b[1] for b in buttons)
+            gaps = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
+            gap = min(g for g in gaps if g > 0) if any(g > 0 for g in gaps) else 0
+            if gap >= 40:
+                return max(20, gap // 3)
+        return 35
 
     def _mutual_try_accept(self):
         """被动方：多人邀请列表里逐行核对邀请人，只点好友那一行的「接受」。
 
-        单人弹窗实测：昵称 cy≈242、接受按钮 cy≈247，同一行 y 差约 5px，
-        故用 35px 容差按 y 配对。好友不在列表中时点「拒绝」清掉一个非好友
-        邀请，下一轮好友升到可见位置再接受。返回是否处理过。
+        两条邀请真实截图实测：行距 107px、同行昵称与按钮 y 差 4.5px，
+        容差按行距动态推导（见 `_invite_row_tolerance`），不再用固定 35px 硬编码。
+        好友不在列表中时点「拒绝」清掉一个非好友邀请，下一轮好友升到可见
+        位置再接受。返回是否处理过。
         """
         if not self.mutual_mode or not self.friend_name or self._mutual_role != "accept":
             return False
@@ -3100,12 +3278,13 @@ class GameBot:
         target = self._normalize_friend_text(self.friend_name)
         rows = self._ocr_inviter_rows(img)
         buttons = self._find_accept_buttons(img)
+        tol = self._invite_row_tolerance(buttons)
         hit = None
         hit_raw = None
         for norm, raw, cy in rows:
             if not self._friend_name_matches(target, norm):
                 continue
-            cands = [b for b in buttons if abs(b[1] - cy) <= 35]
+            cands = [b for b in buttons if abs(b[1] - cy) <= tol]
             if cands:
                 hit = min(cands, key=lambda b: abs(b[1] - cy))
                 hit_raw = raw
@@ -3119,8 +3298,9 @@ class GameBot:
                 time.sleep(0.5)
                 return True
 
-        seen = [t for _, t, _ in rows]
-        print(f"[互环] 邀请列表中无好友「{self.friend_name}」（读到：{seen}），点拒绝")
+        # 日志只列真正的邀请行（能配上接受按钮的昵称），不再打印全屏噪声
+        seen = [raw for _, raw, cy in rows if any(abs(b[1] - cy) <= tol for b in buttons)]
+        print(f"[互环] 邀请列表中无好友「{self.friend_name}」（候选：{seen}），点拒绝")
         self.find_click_reject_invite()
         self._mutual_accept_fail_ts = time.time()
         time.sleep(0.2)
@@ -3339,6 +3519,11 @@ class GameBot:
         self._screenshot_bgr = None
         self._wait_render(0.8)
 
+        # 启动通用归位：不管用户停在哪个界面开启哪种模式，先一路点左下角
+        # 返回箭头回到「无返回按钮」的基地主页，再走各模式原有导航流程。
+        # 解决各模式启动场景覆盖不全、从中间页启动时流程走不下去的问题。
+        self.reset_to_home_on_start()
+
         # timestamp = time.time()
         while self.running:
             # 单步调试：每轮阻塞等待 GUI 点"下一步"，避免自动连跑刷屏。
@@ -3397,9 +3582,14 @@ class GameBot:
                 # 1.5) 挑战失败页：无「下一关」，先确认失败文案再点返回 → 详情页重开。
                 #     不可无条件 find_click_return（成功结算也有返回，会误退出）。
                 if self.find_click_element_fail_return():
-                    self.element_pending_battle = False
+                    # 失败返回后回到的是「核心试炼详情页」（挑战按钮可见），不是历练大厅。
+                    # 1) 清零上一局导航残留的下滑计数，否则下一帧直接走步骤8下滑把详情页滚走；
+                    # 2) 进入「待战斗等待态」——步骤3会持续等详情页挑战按钮出现再接手点挑战，
+                    #    过渡期间不导航、不下滑。与成功结算「下一关」用同一套等待机制。
+                    self.element_pending_battle = True
                     self.element_after_next = False
                     self.element_pending_since = time.time()
+                    self.element_scroll_count = 0
                     self.battle_count += 1
                     if self.on_battle_count_changed:
                         self.on_battle_count_changed(self.battle_count)

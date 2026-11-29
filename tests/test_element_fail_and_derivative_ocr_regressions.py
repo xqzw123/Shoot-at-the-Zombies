@@ -102,10 +102,33 @@ class TestElementFailReturn(unittest.TestCase):
         idx_fail = src.index("find_click_element_fail_return")
         idx_next = src.index("find_click_element_next")
         self.assertLess(idx_next, idx_fail, "失败返回应在下一关之后")
-        snippet = src[idx_fail:idx_fail + 500]
-        self.assertIn("element_pending_battle = False", snippet)
+        snippet = src[idx_fail:idx_fail + 700]
         self.assertIn("element_after_next = False", snippet)
         self.assertIn("battle_count += 1", snippet)
+        # 失败返回后进入「等待详情页」态：pending_battle=True（步骤3持续等挑战按钮
+        # 出现再接手），并清零残留下滑计数，避免直接走进步骤8把详情页滚走。
+        self.assertIn("element_pending_battle = True", snippet)
+        self.assertIn("element_scroll_count = 0", snippet)
+
+    def test_fail_return_does_not_scroll_detail_page_away(self):
+        """失败返回分支必须清零下滑计数，否则返回后仍在详情页却继续下滑。"""
+        src = _method_source("GameBot", "main_loop")
+        idx_fail = src.index("find_click_element_fail_return")
+        # 失败返回块到下一个选技能判定之间
+        block = src[idx_fail:src.index("find_click_skill_element", idx_fail)]
+        self.assertIn("element_scroll_count = 0", block)
+        # 必须进入等待态，而不是直接放行到导航/下滑
+        self.assertIn("element_pending_battle = True", block)
+
+    def test_core_detail_challenge_is_recognizable(self):
+        """用户截图（核心试炼详情页）挑战按钮模板须高于步骤5阈值0.9。"""
+        import cv2
+        img = cv2.imread("screenshots/element_core_client.png")
+        if img is None:
+            self.skipTest("无核心试炼截图")
+        tpl = cv2.imread("templates/element-core-btn.png")
+        score = cv2.minMaxLoc(cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED))[1]
+        self.assertGreaterEqual(score, 0.9, "详情页挑战按钮应能被步骤5直接点中")
 
     def test_mode5_reuses_receive_before_lobby_scroll(self):
         """元素 continue 跳过通用段，须在 mode=5 内复用领取/关闭，且仍躲开 find_click_return。"""
