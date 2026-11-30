@@ -352,6 +352,12 @@ class GameBot:
         self._match_log_state = {}      # {模板名: (状态桶, 上次打印时间)}
         self.MATCH_LOG_INTERVAL = 20    # 同一模板状态不变时的最短重复间隔(秒)
         self.MATCH_LOG_NEAR = 0.28      # 低于阈值但在该范围内记为"接近阈值"(重点诊断信号)
+        # 模式状态机日志节流：同一状态键 10 秒内只打印一次，避免主循环刷屏。
+        # 主线等分支以前完全没有日志，模板失配时用户只能看到"一直点战斗"却无从排查。
+        self._branch_log_state = {}
+        # 主线卡关页：难度是否已确认。离开页面时清零，下次进页只点一次普通标签。
+        self.mainline_difficulty_ready = False
+        self.mainline_last_start_ts = 0
         # 抢队：点间隔 + 按「新队伍出现」统计成功率（旧队空点不计入）
         self.recruit_click_interval = max(0.01, float(recruit_click_interval))
         self._recruit_prev_ys = set()
@@ -956,6 +962,14 @@ class GameBot:
         tag = "命中" if hit else "接近阈值(未点击)"
         print(f"[匹配] {name:<22s} {score:.3f}/{threshold:.2f} {tag} @({max_loc[0]},{max_loc[1]})")
 
+    def _log_throttled(self, key, msg, interval=10):
+        """模式状态机日志节流：同一 key 在 interval 秒内只打印一次。"""
+        now = time.time()
+        if now - self._branch_log_state.get(key, 0) < interval:
+            return
+        self._branch_log_state[key] = now
+        print(msg)
+
     def find_all_templates(self, template_name, threshold=0.8):
         """在游戏窗口中查找所有匹配的模板图像位置"""
         if template_name in self.template_cache:
@@ -1413,6 +1427,74 @@ class GameBot:
             self._ocr_load_failed = True
             print(f"[OCR] 初始化失败，衍生名识别不可用: {e}")
             return None
+
+    def _ocr_text_boxes(self, img=None, roi=None, min_score=0.5, upscale=1.0):
+        """OCR 文本锚点：返回 [(文字, cx, cy, score), ...]，坐标为**客户区**像素。
+
+        与 `_ocr_card_name`（只返回文字）不同，这里保留每个文本的位置，用于按
+        文字内容定位按钮/页标签。游戏换皮时按钮文字比美术模板稳定得多：
+        11-30 主线失配实证——`card-start.png` 在当前「开始游戏」按钮上只有 0.438，
+        而 OCR 直接读到「开始游戏」(271,827)；`card-normal-1.png` 甚至误命中
+        旁边的「精英」标签(0.745)，导致点错难度。
+
+        roi: (x1, y1, x2, y2) 客户区；None 表示整屏。
+        upscale: 小字放大倍数，返回的坐标会自动换算回原图。
+        OCR 不可用时返回空列表，调用方必须走显式兜底，不能静默空转。
+        """
+        engine = self._get_ocr_engine()
+        if engine is None:
+            return []
+        if img is None:
+            img = self.take_screenshot(force_new=True)
+        if img is None:
+            return []
+        h, w = img.shape[:2]
+        if roi:
+            x1, y1 = max(0, int(roi[0])), max(0, int(roi[1]))
+            x2, y2 = min(w, int(roi[2])), min(h, int(roi[3]))
+        else:
+            x1, y1, x2, y2 = 0, 0, w, h
+        if x2 <= x1 or y2 <= y1:
+            return []
+        crop = img[y1:y2, x1:x2]
+        scale = float(upscale)
+        if scale != 1.0:
+            crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        try:
+            result, _ = engine(crop)
+        except Exception as e:
+            if self.match_log_enabled:
+                print(f"[OCR] 文本锚点识别失败: {e}")
+            return []
+        hits = []
+        for item in (result or []):
+            if len(item) < 3:
+                continue
+            try:
+                score = float(item[2])
+            except (TypeError, ValueError):
+                continue
+            if score < min_score:
+                continue
+            text = self._normalize_skill_text(item[1])
+            if not text:
+                continue
+            xs = [float(pt[0]) for pt in item[0]]
+            ys = [float(pt[1]) for pt in item[0]]
+            cx = (min(xs) + max(xs)) / 2.0 / scale + x1
+            cy = (min(ys) + max(ys)) / 2.0 / scale + y1
+            hits.append((text, cx, cy, score))
+        return hits
+
+    def find_text(self, keywords, roi=None, min_score=0.5, img=None):
+        """找到第一个包含任一关键词的文本锚点，返回客户区 (cx, cy)；找不到返回 None。"""
+        if isinstance(keywords, str):
+            keywords = [keywords]
+        keys = [self._normalize_skill_text(k) for k in keywords if k]
+        for text, cx, cy, score in self._ocr_text_boxes(img=img, roi=roi, min_score=min_score):
+            if any(k in text for k in keys):
+                return (cx, cy)
+        return None
 
     def _ocr_card_derivative(self, img, cx, cy, half_w=70, top=-145, bottom=-95):
         """读卡顶标题栏的衍生技能名（如「伤害增幅」「轰炸增伤」）。
@@ -2062,8 +2144,113 @@ class GameBot:
         """判断能否点击退出按钮"""
         self.click_template("exit.png")
 
+    def mainline_page_info(self, img=None):
+        """识别主线卡关页：难度标签(普通/精英) + 开始游戏按钮，全部用 OCR 文本锚点。
+
+        返回 {'img':img, 'difficulty':[(text,cx,cy,score)], 'start':(text,cx,cy,score)}
+        或 None。远征/征途房间同样有「开始游戏」按钮，但没有「普通/精英」难度标签，
+        靠两者共存区分，避免串模式误点。
+
+        不用 card-normal-1.png / card-normal.png / card-start.png 做判据：11-30 实测
+        在当前游戏 UI 上分别只有 0.745 / 0.593 / 0.438，其中 card-normal-1 还误命中
+        了「精英」标签（模板失配 → 点错难度 → 永远到不了开始游戏）。
+        """
+        if img is None:
+            img = self.take_screenshot(force_new=True)
+        if img is None:
+            return None
+        h, _ = img.shape[:2]
+        texts = self._ocr_text_boxes(img, min_score=0.5)
+        difficulty = [
+            t for t in texts
+            if t[0] in ("普通", "精英") and 0.15 * h < t[2] < 0.40 * h
+        ]
+        starts = [
+            t for t in texts
+            if "开始游戏" in t[0] and t[2] > 0.68 * h
+        ]
+        if not difficulty or not starts:
+            return None
+        return {
+            "img": img,
+            "difficulty": difficulty,
+            "start": max(starts, key=lambda t: t[3]),
+        }
+
+    @staticmethod
+    def _tab_green_score(img, cx, cy, half_w=45, half_h=14):
+        """难度标签底色的"绿"程度：BGR 通道 G-B。选中(绿)为正，未选中(棕)接近 0/为负。"""
+        h, w = img.shape[:2]
+        x1, x2 = max(0, int(cx - half_w)), min(w, int(cx + half_w))
+        y1, y2 = max(0, int(cy - half_h)), min(h, int(cy + half_h))
+        if x2 <= x1 or y2 <= y1:
+            return 0.0
+        mean = img[y1:y2, x1:x2].mean(axis=(0, 1))
+        return float(mean[1] - mean[0])
+
+    def _mainline_ensure_normal(self, info):
+        """只在「普通」未选中时点它；拿不准也点一次（重复点已选标签无副作用）。"""
+        normal = next((t for t in info["difficulty"] if t[0] == "普通"), None)
+        if not normal:
+            return False
+        scores = {
+            t[0]: self._tab_green_score(info["img"], t[1], t[2])
+            for t in info["difficulty"]
+        }
+        if "精英" in scores and scores["普通"] <= scores["精英"] + 20:
+            pos = self._client_xy(normal[1], normal[2])
+            if pos:
+                self.click(*pos)
+                self._log_throttled("mainline.difficulty", "[主线] 点击「普通」难度标签")
+                time.sleep(0.2)
+        return True
+
+    def run_mainline_step(self):
+        """主线一步：不在卡关页才点底部战斗 TAB；在卡关页按文字锚点选普通 + 开始游戏。
+
+        返回 True 表示本轮已处理；False 表示未识别到可操作元素，主循环继续。
+        这样即使 OCR 暂未读到文字，也不会每轮重复点「战斗」TAB。
+        """
+        info = self.mainline_page_info()
+        if info is None:
+            self.mainline_difficulty_ready = False
+            if self._get_ocr_engine() is None:
+                # OCR 依赖缺失时保留旧链路，但必须显式告警，不能静默空转。
+                self._log_throttled(
+                    "mainline.noocr", "[主线] OCR 不可用，回退旧模板（可能随游戏更新失配）"
+                )
+                self.find_click_card()
+                return True
+            tab = self.find_template("battle-1.png", 0.9) or self.find_template("battle.png", 0.9)
+            if tab:
+                self.click(*tab)
+                self._log_throttled("mainline.tab", "[主线] 未在卡关页，点击底部「战斗」TAB")
+                return True
+            self._log_throttled("mainline.wait", "[主线] 等待卡关页出现（未识别到战斗TAB/难度标签）")
+            return False
+
+        if not self.mainline_difficulty_ready:
+            self._mainline_ensure_normal(info)
+            self.mainline_difficulty_ready = True
+
+        # 点开始游戏后有加载过程，3 秒内不重复点击；离开页面会清零难度状态。
+        if time.time() - self.mainline_last_start_ts < 3:
+            return True
+        start = info["start"]
+        pos = self._client_xy(start[1], start[2])
+        if not pos:
+            return False
+        self.click(*pos)
+        self.mainline_last_start_ts = time.time()
+        self._log_throttled(
+            "mainline.start",
+            f"[主线] 点击「开始游戏」(OCR {start[3]:.2f} @ {int(start[1])},{int(start[2])})",
+        )
+        time.sleep(0.2)
+        return True
+
     def find_click_card(self):
-        """判断能否点击卡关按钮"""
+        """旧主线模板链路：仅 OCR 依赖不可用时兜底，正常流程走 run_mainline_step()。"""
         card1 = self.find_template("card-normal-1.png")
         if card1:
             self.click(*card1)
@@ -2081,12 +2268,151 @@ class GameBot:
         """判断能否点击橘子开始游戏按钮"""
         self.click_template("orange-start.png")
 
+    def expedition_page_info(self, img=None, texts=None):
+        """远征房间通用识别：只认所有副本共有的房间结构文字，不认具体副本标题。
+
+        11-30 实测根因：远征有多个副本（生化实验室 / 暗黑修道院 / 法老王墓穴…），
+        房间按钮模板 expedition-team-hall.png 在用户日志里只有 0.536，
+        expedition-exit.png 0.581 且误命中画面中部，expedition-tickets.png 0.916
+        则只是底部常驻门票 HUD（任何状态都在），拿它判断"有票可开"必然误判。
+        文字锚点用所有副本共有的「远征一队/二队」+「开始游戏/组队大厅/房间锁」，
+        副本标题只记日志、不参与判定，游戏新增副本也无需改代码。
+
+        返回 {'img','team','start','hall','lock','title'} 或 None（不在房间）。
+        texts 可由调用方一次 OCR 后传入，避免同一帧跑两遍全屏 OCR。
+        """
+        if img is None:
+            img = self.take_screenshot(force_new=True)
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        if texts is None:
+            texts = self._ocr_text_boxes(img, min_score=0.5)
+        team = next((
+            t for t in texts
+            if "队" in t[0] and ("远征" in t[0] or "一队" in t[0] or "二队" in t[0])
+            and 0.68 * h < t[2] < 0.86 * h
+        ), None)
+        bottom = [t for t in texts if t[2] > 0.84 * h]
+        start = next((t for t in bottom if "开始游戏" in t[0]), None)
+        hall = next((t for t in bottom if "组队大厅" in t[0]), None)
+        lock = next((t for t in bottom if "房间锁" in t[0]), None)
+        if not team or not (start or hall or lock):
+            return None
+        # 标题仅用于日志：取上方左侧最长的副本名，排除顶部状态栏与"限时/奖励"行
+        titles = [
+            t for t in texts
+            if 0.11 * h < t[2] < 0.22 * h and t[1] < 0.55 * w
+            and len(t[0]) >= 3 and not t[0].isdigit()
+            and not any(k in t[0] for k in ("时长", "奖励", "挑战", "分"))
+        ]
+        title = min(titles, key=lambda t: t[2]) if titles else None
+        return {
+            "img": img, "team": team, "start": start,
+            "hall": hall, "lock": lock, "title": title,
+        }
+
+    def expedition_battle_info(self, img=None, texts=None):
+        """识别远征战斗准备页 / 怪物强化弹窗。
+
+        战斗页和组队房间共用底部「远征一队/二队」HUD：expedition-team-2.png
+        在两页都是 0.98，旧模板兜底会把战斗页误判成房间，于是走到
+        handle_expedition_team_state()，按血条 100% 点到 BOSS，弹出
+        「怪物强化」弹窗；弹窗遮住房间按钮后又被判成"不在房间"，去
+        历练大厅反复上滑找挑战按钮——这就是用户说的「卡在 BOSS 调整界面滑动」。
+
+        判据全部用战斗页特有文字：
+          dialog — 「怪物强化」或「开始挑战」
+          prep   — 「剩余…时间」+「首领血量」+ 多个「100%」血条
+        返回 {'img','phase',...} 或 None（不是战斗页）。
+        """
+        if img is None:
+            img = self.take_screenshot(force_new=True)
+        if img is None:
+            return None
+        if texts is None:
+            texts = self._ocr_text_boxes(img, min_score=0.5)
+        h, _ = img.shape[:2]
+        buff = next((t for t in texts if "怪物强化" in t[0] or "怪物加强" in t[0]), None)
+        start = next((t for t in texts if "开始挑战" in t[0]), None)
+        timer = next(
+            (t for t in texts if "剩余" in t[0] and "时间" in t[0]), None
+        )
+        top_hp = next((t for t in texts if "首领血量" in t[0]), None)
+        if not (buff or start or timer or top_hp):
+            return None
+        if buff or (start and not top_hp):
+            return {"img": img, "phase": "dialog", "start": start, "buff": buff}
+        if not timer or not top_hp:
+            return None
+        # BOSS 血条在上（客户区 y≈457），小怪在下（y≈633）；按位置区分，
+        # 不再用 find_expedition_health_100s() 的"只有一个就点"碰运气。
+        fulls = [
+            t for t in texts
+            if t[0].replace("％", "%").strip() == "100%"
+            and 0.4 * h < t[2] < 0.8 * h
+        ]
+        minions = sorted(
+            [t for t in fulls if t[2] > 0.55 * h], key=lambda t: -t[2]
+        )
+        boss = [t for t in fulls if t[2] <= 0.55 * h]
+        # 血条掉到非 100% 时 fulls 为空，但仍是战斗页；必须继续返回 prep，
+        # 否则会被队伍标签模板兜底判成房间，在战斗中误点准备/开始游戏。
+        return {
+            "img": img, "phase": "prep", "minions": minions,
+            "boss": boss, "timer": timer, "top": top_hp,
+        }
+
+    def run_expedition_battle_step(self, info):
+        """战斗页一步：弹窗点「开始挑战」；准备页先点小怪，绝不点 BOSS。
+
+        返回 True 表示本轮已处理，主循环 continue；任何情况下都不回退到
+        「回基地 → 历练大厅 → 上滑找挑战按钮」的导航链（那会在弹窗上空滑）。
+        """
+        if info.get("phase") == "dialog":
+            btn = info.get("start")
+            if btn:
+                pos = self._client_xy(btn[1], btn[2])
+                if pos:
+                    self.click(*pos)
+                    self._log_throttled(
+                        "expedition.dialog.start",
+                        "[远征] 点击「开始挑战」关闭怪物强化弹窗",
+                    )
+                    time.sleep(0.2)
+                    return True
+            # OCR 漏读按钮文字时用旧模板兜底，但仍留在弹窗状态处理，不去导航。
+            self.find_click_start_challenge()
+            return True
+
+        minions = info.get("minions") or []
+        if minions:
+            t = minions[0]  # 最下方的小怪
+            pos = self._client_xy(t[1], t[2] - 100)
+            if pos:
+                self.click(*pos)
+                self._log_throttled(
+                    "expedition.minion",
+                    f"[远征] 先点小怪调整 (OCR 100% @ {int(t[1])},{int(t[2])})",
+                )
+                time.sleep(0.2)
+                return True
+        self._log_throttled(
+            "expedition.prep.wait", "[远征] 战斗准备页未见小怪血条，等待渲染（不点 BOSS）"
+        )
+        return True
+
+    @staticmethod
+    def _expedition_is_host(info):
+        """房主判据：房间内「开始游戏」按钮可见。不再用常驻门票 HUD 图标。"""
+        return bool(info and info.get("start"))
+
     def find_expedition_team(self):
-        """判断能否在远征队伍中"""
-        expedition_team_icons = ["expedition-team.png", "expedition-team-2.png"]
-        for icon in expedition_team_icons:
-            expedition_team = self.find_template(icon)
-            if expedition_team:
+        """判断能否在远征队伍中：OCR 房间结构优先，旧小模板仅兜底。"""
+        if self._get_ocr_engine() is not None and self.expedition_page_info():
+            return True
+        for icon in ("expedition-team.png", "expedition-team-2.png"):
+            if self.find_template(icon):
                 return True
         return False
 
@@ -2393,10 +2719,21 @@ class GameBot:
         return True
 
     def find_click_expedition_challenge(self):
-        """判断能否点击远征挑战按钮"""
-        self.click_first_template(
+        """判断能否点击远征挑战按钮；点到返回 True。
+
+        11-30 全模式审计：远征沿用固定上滑 200px + 双模板入口，失配时原本静默。
+        这里补一条节流告警，出现同类 UI 改版时能像主线一样从日志直接定位，
+        而不必等用户观察到「一直在点基地/历练」。
+        """
+        hit = self.click_first_template(
             ["expedition-challenge.png", "expedition-challenge-1.png"]
         )
+        if not hit:
+            self._log_throttled(
+                "expedition.challenge",
+                "[远征] 未找到挑战按钮（模板可能失配或滚动位置变化）",
+            )
+        return hit
 
     def find_zhentu_title(self):
         """定位历练大厅「寰球征途」卡片标题（备用锚点）。"""
@@ -2754,13 +3091,47 @@ class GameBot:
                 return True
         return False
 
-    def find_click_expedition_team_hall(self):
-        """判断能否点击远征队伍大厅按钮"""
-        self.click_template("expedition-team-hall.png")
+    def find_click_expedition_team_hall(self, info=None):
+        """点远征「组队大厅」：OCR 文字锚点优先，旧模板兜底。
+
+        用户 11-30 日志里 expedition-team-hall.png 只有 0.536，而文字锚点
+        「组队大厅」可直接读到 (504,936)；副本换皮不影响按钮文字。
+        """
+        hall = info.get("hall") if info else None
+        if not hall and self._get_ocr_engine() is not None:
+            img = (info or {}).get("img")
+            h, w = (img.shape[:2] if img is not None else (1010, 542))
+            hall = self.find_text(
+                "组队大厅",
+                roi=(int(0.68 * w), int(0.84 * h), w, h),
+                min_score=0.5, img=img,
+            )
+        if hall:
+            cx, cy = (hall[1], hall[2]) if len(hall) >= 4 else hall
+            pos = self._client_xy(cx, cy)
+            if pos:
+                self.click(*pos)
+                self._log_throttled(
+                    "expedition.hall.click", "[远征] 点击「组队大厅」(OCR 文字锚点)"
+                )
+                return True
+        return self.click_template("expedition-team-hall.png")
 
     def find_click_expedition_fast_join(self):
         """判断能否点击远征快速加入按钮"""
         self.click_template("expedition-fast-join.png")
+
+    def find_click_fast_join_text(self, img=None):
+        """组队大厅弹窗里点「快速加入」；OCR 读不到返回 False 走模板兜底。"""
+        pos = self.find_text("快速加", min_score=0.5, img=img)
+        if not pos:
+            return False
+        screen = self._client_xy(*pos)
+        if not screen:
+            return False
+        self.click(*screen)
+        self._log_throttled("expedition.join.click", "[远征] 点击「快速加入」(OCR 文字锚点)")
+        return True
 
     def find_expedition_tickets(self):
         """判断能否发现远征门票按钮"""
@@ -2771,25 +3142,72 @@ class GameBot:
                 return True
         return False
 
-    def click_expedition_fast_join(self):
-        """点击远征快速加入按钮"""
-        self.find_click_expedition_team_hall()
-        time.sleep(1)
-        self.find_click_expedition_fast_join()
-        time.sleep(1)
-        self.expedition_in_team_max_time = (
-            time.time() + self.wait_time
-        )  # 当前时间戳+wait_time秒 wait_time秒后重新点击
+    def click_expedition_fast_join(self, info=None):
+        """点击远征快速加入：组队大厅 → 快速加入。
 
-    def find_click_expedition_ready(self):
-        """判断能否点击远征准备按钮"""
-        ready_icon = ["expedition-ready.png"]
-        for icon in ready_icon:
-            ready = self.find_template(icon)
+        两步都必须显式确认；旧代码不管点没点到都把等待计时器重置，
+        于是「组队大厅 0.536 没点中 → 只刷等待时间剩余 N 秒」的空转被藏起来。
+        """
+        hall_ok = self.find_click_expedition_team_hall(info)
+        if not hall_ok:
+            self._log_throttled(
+                "expedition.hall.miss", "[远征] 未找到「组队大厅」，本轮重加失败"
+            )
+        time.sleep(1)
+        join_ok = self.find_click_fast_join_text((info or {}).get("img"))
+        if not join_ok:
+            join_ok = self.click_template("expedition-fast-join.png")
+        if not join_ok:
+            self._log_throttled(
+                "expedition.join.miss", "[远征] 未找到「快速加入」，本轮重加失败"
+            )
+        time.sleep(1)
+        ok = hall_ok and join_ok
+        if ok:
+            # 只有真的进了组队大厅并点了快速加入才重置等待；
+            # 失败时保留旧计时器，让下一轮立刻重试，不再「空转 60 秒」。
+            self.expedition_in_team_max_time = time.time() + self.wait_time
+        return ok
+
+    def find_click_expedition_ready(self, info=None):
+        """点准备：OCR 文字锚点优先，已「取消准备」则不点；模板兜底。"""
+        img = (info or {}).get("img")
+        if img is not None and self._get_ocr_engine() is not None:
+            h, w = img.shape[:2]
+            texts = self._ocr_text_boxes(
+                img, roi=(0, int(0.80 * h), w, h), min_score=0.5
+            )
+            if any("取消准备" in t[0] for t in texts):
+                return False
+            ready = next((t for t in texts if "准备" in t[0]), None)
             if ready:
-                self.click(*ready)
-                time.sleep(0.1)
-                break
+                pos = self._client_xy(ready[1], ready[2])
+                if pos:
+                    self.click(*pos)
+                    self._log_throttled(
+                        "expedition.ready", "[远征] 点击「准备」(OCR 文字锚点)"
+                    )
+                    time.sleep(0.1)
+                    return True
+        ready = self.find_template("expedition-ready.png")
+        if ready:
+            self.click(*ready)
+            time.sleep(0.1)
+            return True
+        return False
+
+    def _click_expedition_start(self, info=None):
+        """点「开始游戏」的 OCR 通道；读不到返回 False，由调用方走模板兜底。"""
+        if info and info.get("start"):
+            pos = self._client_xy(info["start"][1], info["start"][2])
+            if pos:
+                self.click(*pos)
+                self._log_throttled(
+                    "expedition.start", "[远征] 点击「开始游戏」(OCR 文字锚点)"
+                )
+                time.sleep(0.2)
+                return True
+        return False
 
     def find_expedition_personnels(self):
         """判断能否发现远征人员按钮"""
@@ -3321,8 +3739,8 @@ class GameBot:
         print(f"[互环] 本局结束，下局{'我主动拉' if self._mutual_role == 'invite' else '等对方拉'}")
 
     def find_click_start_game_button(self):
-        """判断能否点击开始游戏按钮"""
-        self.click_template("start-game-button.png")
+        """判断能否点击开始游戏按钮；点到返回 True。"""
+        return self.click_template("start-game-button.png")
 
     def find_expedition_vice_captain(self):
         """判断能否远征副队长按钮"""
@@ -3380,44 +3798,62 @@ class GameBot:
             if double_abyss:
                 return double_abyss
         return None
-    def expedition_in_team(self, in_expedition):
-        """判断是否在远征团队中"""
+    def expedition_in_team(self, in_expedition, info=None):
+        """远征房间决策。in_expedition 实为「当前难度是否符合目标」。
+
+        返回 True 表示本轮确实发起了开局/准备/重加，调用方可重置等待计时；
+        返回 False 表示什么都没点（例如已准备），此时才应等到超时再重试。
+        """
         if not in_expedition:
-            self.click_expedition_fast_join()
-        else:
-            tickets = self.find_expedition_tickets()
-            # 穷B模式
-            if tickets and self.rich_mode == 1:
-                self.click_expedition_fast_join()
-            else:
-                if self.rich_mode in (0, 2):
-                    vice_captain = self.find_expedition_vice_captain()
-                    base_button = self.find_base()
-                    if not vice_captain and not base_button:
-                        self.find_click_start_game_button()
-                self.find_click_expedition_ready()
-                self.find_click_sure()
+            return self.click_expedition_fast_join(info)
+        if self.rich_mode == 1:
+            # 穷B模式：只在自己是房主（「开始游戏」可见）时重加别人队伍，绝不出票。
+            # 旧代码用 expedition-tickets.png 判「有票」，但那是底部常驻门票 HUD，
+            # 房间里恒命中 → 每轮重加却点不中组队大厅，只剩「等待时间剩余 N 秒」空转。
+            host = self._expedition_is_host(info)
+            if not host and self._get_ocr_engine() is None:
+                host = bool(self.find_template("start-game-button.png", 0.85))
+            if host:
+                self._log_throttled(
+                    "expedition.poor.host",
+                    "[远征] 穷B模式：当前为房主，重新组队大厅快速加入（不出票）",
+                )
+                return self.click_expedition_fast_join(info)
+        acted = False
+        if self.rich_mode in (0, 2):
+            vice_captain = self.find_expedition_vice_captain()
+            base_button = self.find_base()
+            if not vice_captain and not base_button:
+                # OCR 锚点优先；读不到才退回 start-game-button.png（不可省略：
+                # 征途/远征共用这个开局按钮，OCR 偶发漏读时仍需能开局）。
+                if info and self._click_expedition_start(info):
+                    acted = True
+                else:
+                    acted = self.find_click_start_game_button() or acted
+        if self.find_click_expedition_ready(info):
+            acted = True
+        self.find_click_sure()
+        return acted
 
-    def handle_expedition_team_state(self):
-        """远征/寰球征途共用的队伍页处理：秒退、继续、清人、精英标注、血量100。
+    def handle_expedition_team_state(self, info=None):
+        """远征队伍页处理：继续、清人、精英标注、血量100（不含秒退）。
 
+        11-30 应用户要求取消远征秒退：原秒退分支依赖 expedition-exit.png，
+        在战斗准备页会被判为 prep 而根本走不到，在房间页又与「一个人就退出」
+        共用同一退出按钮，属于无效且易误触的逻辑，已整体移除。
         只处理已进入队伍页之后的状态；导航与快速加入由各模式自己负责。
-        返回 True 表示已秒退/退出，主循环应 continue。
+        info 为 expedition_page_info() 结果；传入后即使 exit 模板失配也不会
+        整段跳过（11-30 日志 exit 0.581，导致继续/清人/精英标注全部失效）。
+        返回 True 表示已退出房间，主循环应 continue。
         """
         expedition_exit_button = self.find_expedition_exit()
-        if not expedition_exit_button:
+        if not info and not expedition_exit_button:
             return False
-        if self.quick_exit:
-            self.force_click_stop()
-            self.find_click_exit()
-            self.click(*expedition_exit_button)
-            self.find_click_sure()
-            return True
         self.find_click_expedition_continue()
         self.find_click_close()
         # 一个人就退出
         vice_captain_tag = self.find_expedition_vice_captain_tag()
-        if vice_captain_tag:
+        if vice_captain_tag and expedition_exit_button:
             self.click(*expedition_exit_button)
             self.find_click_sure()
             return False
@@ -3432,6 +3868,90 @@ class GameBot:
             self.click(expedition_healths[0][0], expedition_healths[0][1] - 100)
             time.sleep(0.1)
             self.find_click_start_challenge()
+        return False
+
+    def run_expedition_step(self, mode):
+        """远征一步：OCR 房间结构判定 → 房间内处理；不在房间才走入口导航。
+
+        副本标题（生化实验室 / 暗黑修道院 / 法老王墓穴…）只用于日志，
+        判据永远是所有副本共有的队伍标签 + 底部按钮，新增副本无需改代码。
+        返回 True 表示房间内已处理完（主循环 continue）；
+        False 表示不在房间，主循环继续走「点击继续 / 战斗」流程。
+        """
+        # 战斗页与房间共用「远征一队/二队」HUD，必须先识别战斗页，
+        # 否则模板兜底会把准备页/强化弹窗当成房间，点到 BOSS 后空滑。
+        img = self.take_screenshot(force_new=True)
+        texts = (
+            self._ocr_text_boxes(img, min_score=0.5)
+            if self._get_ocr_engine() is not None else []
+        )
+        battle = self.expedition_battle_info(img=img, texts=texts)
+        if battle:
+            return self.run_expedition_battle_step(battle)
+
+        info = self.expedition_page_info(img=img, texts=texts)
+        if not info:
+            # OCR 读不到（依赖缺失 / 文字被弹窗遮挡）时用旧小模板兜底，
+            # 避免把房间误判成"不在远征"后又去点基地、历练。
+            if any(
+                self.find_template(n)
+                for n in ("expedition-team.png", "expedition-team-2.png")
+            ):
+                self._log_throttled(
+                    "expedition.fallback",
+                    "[远征] OCR 未识别房间，使用队伍标签模板兜底（可能随更新失配）",
+                )
+                img = self.take_screenshot()
+                info = {
+                    "img": img, "team": None, "start": None,
+                    "hall": None, "lock": None, "title": None,
+                }
+            elif self._get_ocr_engine() is None:
+                self._log_throttled(
+                    "expedition.noocr", "[远征] OCR 不可用，房间判定退化为旧模板"
+                )
+
+        if info:
+            if info.get("title"):
+                self._log_throttled(
+                    "expedition.room",
+                    f"[远征] 房间: {info['title'][0]} / {info['team'][0] if info.get('team') else '队伍标签未识别'}",
+                )
+            if self.handle_expedition_team_state(info):
+                return True
+            if mode == 2:
+                in_normal = self.find_expedition_normal()
+                if not in_normal:
+                    in_normal = not self.find_expedition_difficulty()
+            else:
+                in_normal = self.find_expedition_difficulty()
+            # 穷B房主 / 难度不符时 expedition_in_team 自己就会重加；
+            # 它失败时不能在同一轮再点一次组队大厅（会连点两遍且掩盖失败）。
+            rejoin_branch = (
+                not in_normal
+                or (self.rich_mode == 1 and self._expedition_is_host(info))
+            )
+            acted = self.expedition_in_team(in_normal, info)
+            if acted:
+                self.expedition_in_team_max_time = time.time() + self.wait_time
+            elif not rejoin_branch and time.time() > self.expedition_in_team_max_time:
+                self._log_throttled(
+                    "expedition.timeout", "[远征] 等待超过最大时间，重新点击"
+                )
+                self.click_expedition_fast_join(info)
+            else:
+                remain = int(self.expedition_in_team_max_time - time.time())
+                self._log_throttled("expedition.wait", f"[远征] 房间内等待（剩余 {remain} 秒）")
+            return True
+
+        # 不在房间：退掉误入的环球队伍，再走原有入口链
+        if self.find_in_huanqiu_team():
+            self.find_click_dont_battle_return()
+        self.find_click_base()
+        self.find_click_experience()
+        # 页面上划 200px 露出远征挑战按钮
+        self.swipe_up(200)
+        self.find_click_expedition_challenge()
         return False
 
     def _handle_esc(self):
@@ -3936,17 +4456,9 @@ class GameBot:
                                 else:
                                     self.find_click_start_game_button()
                                     self.find_click_start_challenge()
-            # 是否刷卡关
+            # 是否刷卡关（主线）：由 OCR 文字锚点驱动，避免旧模板失配后每轮空点战斗 TAB。
             if self.mode == 1:
-                # 先确定位置
-                start_button = self.find_click_start_button()
-                if not start_button:
-                    # 不打远征
-                    self.find_click_dont_battle_return()
-                    self.find_click_continue()
-                    continue
-                # 检查当前页面是否在卡关页面
-                self.find_click_card()
+                self.run_mainline_step()
             # 寰球征途 (mode=6)：挑战 → 组队大厅 → 快速加入，进队后只点准备。
             # 绝不点「开始游戏」：房主开始会消耗团队门票，也就是「出票」。
             # 检测到开始游戏说明当前是房主，重新走组队大厅快速加入别人的队伍。
@@ -4049,40 +4561,12 @@ class GameBot:
                 self.zhentu_join_team()
                 continue
 
+            # 普通/困难远征 (mode=2/3)：OCR 房间结构状态机。
+            # 不再用 expedition-tickets.png（常驻门票 HUD）当"有票可开"判据，
+            # 也不在房间内重复点基地/历练/挑战；房间内处理完直接 continue。
             if self.mode in [2, 3]:
-
-                # 有可能进入环球队伍
-                in_huanqiu_team = self.find_in_huanqiu_team()
-                if in_huanqiu_team:
-                    self.find_click_dont_battle_return()
-
-                # 先找是不是在远征队伍中
-                in_expedition_team = self.find_expedition_team()
-                if not in_expedition_team:
-                    # 打远征
-                    self.find_click_base()
-                    self.find_click_experience()
-                    # 页面上划200px露出远征挑战按钮
-                    self.swipe_up(200)
-                    self.find_click_expedition_challenge()
-                else:
-                    if self.handle_expedition_team_state():
-                        continue
-                if self.mode == 2:
-                    in_normal = self.find_expedition_normal()
-                    if not in_normal:
-                        in_normal = not self.find_expedition_difficulty()
-                    self.expedition_in_team(in_normal)
-                if self.mode == 3:
-                    in_difficulty = self.find_expedition_difficulty()
-                    self.expedition_in_team(in_difficulty)
-                if time.time() > self.expedition_in_team_max_time:
-                    print("等待时间超过最大时间,重新点击")
-                    self.click_expedition_fast_join()
-                else:
-                    remain_time = self.expedition_in_team_max_time - time.time()
-                    remain_time = int(remain_time)
-                    print(f"等待时间剩余{remain_time}秒")
+                if self.run_expedition_step(self.mode):
+                    continue
             # 点击继续
             self.find_click_continue()
             # 每100秒随机点个位置
@@ -4369,7 +4853,7 @@ class GameBotGUI:
 
         self.rich_mode_frame.grid(row=2, column=1, columnspan=2, padx=10, pady=5, sticky=tk.W)
 
-        # 秒退选项（仅普通远征、主线显示）
+        # 秒退选项（仅主线显示；普通远征 11-30 起不再提供）
         self.quick_exit_label = ttk.Label(self.root, text="秒退模式:")
         self.quick_exit_label.grid(row=3, column=0, padx=10, pady=5, sticky=tk.W)
         self.quick_exit_var = tk.BooleanVar(value=False)
@@ -4665,8 +5149,8 @@ class GameBotGUI:
             self.rich_mode_label.grid_remove()
             self.rich_mode_frame.grid_remove()
 
-        # 仅普通远征、主线显示秒退选项
-        if mode in ["普通远征", "主线"]:
+        # 仅主线显示秒退选项；普通远征已取消秒退
+        if mode == "主线":
             self.quick_exit_label.grid(row=3, column=0, padx=10, pady=5, sticky=tk.W)
             self.quick_exit_check.grid(row=3, column=1, padx=10, pady=5, sticky=tk.W)
         else:
@@ -4704,6 +5188,9 @@ class GameBotGUI:
             # 寰球征途只走组队大厅快速加入：不出票、不秒退，避免旧配置残留影响
             if mode == 6:
                 rich_mode = 0
+                quick_exit = False
+            # 普通/困难远征 11-30 起取消秒退，避免 config 里 quick_exit=true 残留生效
+            if mode in (2, 3):
                 quick_exit = False
             # 指定好友仅环球 + 土豪出票有效
             friend_invite_enabled = bool(

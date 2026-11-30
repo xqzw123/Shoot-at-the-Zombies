@@ -1,0 +1,156 @@
+"""远征战斗页回归：先点小怪调整，弹窗点开始挑战，不在弹窗上导航空滑。
+
+覆盖：真实准备页/强化弹窗截图识别、BOSS 与小怪按高度区分、
+      弹窗优先于房间判定、无小怪不点 BOSS、OCR 漏读按钮仍不回退导航。
+"""
+import ast
+import os
+import unittest
+from unittest import mock
+
+import cv2
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PREP = (
+    "C:/Users/Administrator/.workbuddy/clipboard-images/"
+    "clipboard-2026-11-30T14-39-26-460Z-52b75e5e.jpg"
+)
+DIALOG = (
+    "C:/Users/Administrator/.workbuddy/clipboard-images/"
+    "clipboard-2026-11-30T14-39-26-454Z-cd07dda7.png"
+)
+
+
+def _bot():
+    import game_bot
+    bot = game_bot.GameBot.__new__(game_bot.GameBot)
+    bot.game_window = (739, 271)
+    bot.match_log_enabled = False
+    bot._ocr_engine = None
+    bot._ocr_load_failed = False
+    bot._branch_log_state = {}
+    bot.rich_mode = 1
+    bot.clicks = []
+    bot.click = lambda x, y, **kw: bot.clicks.append((x, y))
+    bot.take_screenshot = lambda **kw: np.zeros((1010, 542, 3), dtype=np.uint8)
+    return bot
+
+
+def _engine():
+    from rapidocr_onnxruntime import RapidOCR
+    return RapidOCR()
+
+
+class TestExpeditionBattleRegressions(unittest.TestCase):
+
+    def test_battle_info_uses_text_anchors_not_room_templates(self):
+        with open(os.path.join(ROOT, "game_bot.py"), encoding="utf-8") as f:
+            source = f.read()
+        tree = ast.parse(source)
+        method = ""
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "GameBot":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "expedition_battle_info":
+                        method = ast.get_source_segment(source, item)
+        body = method.split('"""', 2)[-1]
+        self.assertIn("剩余", body)
+        self.assertIn("首领血量", body)
+        self.assertIn("怪物强化", body)
+        for stale in ("expedition-health-100.png", "expedition-team-2.png"):
+            self.assertNotIn(stale, body)
+
+    def test_prep_screenshot_detects_boss_and_two_minions(self):
+        if not os.path.exists(PREP):
+            self.skipTest("缺少 11-30 战斗准备页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        img = cv2.imread(PREP)
+        info = bot.expedition_battle_info(img)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["phase"], "prep")
+        self.assertEqual(len(info["minions"]), 2, "下方两个小怪血条")
+        self.assertEqual(len(info["boss"]), 1, "上方 BOSS 血条")
+        self.assertLess(info["boss"][0][2], 0.55 * img.shape[0])
+        self.assertGreater(info["minions"][0][2], 0.55 * img.shape[0])
+
+    def test_dialog_screenshot_detects_start_challenge(self):
+        if not os.path.exists(DIALOG):
+            self.skipTest("缺少 11-30 怪物强化弹窗截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        info = bot.expedition_battle_info(cv2.imread(DIALOG))
+        self.assertIsNotNone(info)
+        self.assertEqual(info["phase"], "dialog")
+        self.assertIn("开始挑战", info["start"][0])
+        self.assertLess(abs(info["start"][1] - 272), 25)
+        self.assertLess(abs(info["start"][2] - 824), 25)
+
+    def test_prep_clicks_minion_not_boss(self):
+        bot = _bot()
+        info = {
+            "phase": "prep",
+            "minions": [("100%", 152, 633, 0.8), ("100%", 392, 633, 0.8)],
+            "boss": [("100%", 273, 457, 0.9)],
+        }
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(bot.clicks, [(739 + 152, 271 + 533)])
+
+    def test_prep_without_minions_never_clicks_boss(self):
+        bot = _bot()
+        info = {"phase": "prep", "minions": [], "boss": [("100%", 273, 457, 0.9)]}
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(bot.clicks, [])
+        self.assertIn("expedition.prep.wait", bot._branch_log_state)
+
+    def test_dialog_clicks_start_challenge(self):
+        bot = _bot()
+        info = {"phase": "dialog", "start": ("开始挑战", 272, 824, 0.77)}
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(bot.clicks, [(739 + 272, 271 + 824)])
+
+    def test_dialog_preempts_room_and_never_navigates(self):
+        bot = _bot()
+        battle = {"phase": "dialog", "start": None}
+        with mock.patch.object(bot, "expedition_battle_info", return_value=battle), \
+             mock.patch.object(bot, "find_click_start_challenge") as start, \
+             mock.patch.object(bot, "find_template", side_effect=AssertionError("弹窗内不得找房间模板")), \
+             mock.patch.object(bot, "find_click_base") as base, \
+             mock.patch.object(bot, "find_click_experience") as experience, \
+             mock.patch.object(bot, "swipe_up") as swipe, \
+             mock.patch.object(bot, "find_click_expedition_challenge") as challenge:
+            self.assertTrue(bot.run_expedition_step(2))
+        start.assert_called_once()
+        for call in (base, experience, swipe, challenge):
+            call.assert_not_called()
+
+    def test_battle_page_without_full_health_stays_prep(self):
+        """血量掉出 100% 后仍须识别为战斗页，不能被队伍标签兜底判成房间。"""
+        bot = _bot()
+        texts = [
+            ("剩余挑战时间29：36", 141, 81, 0.84),
+            ("首领血量80%", 272, 105, 0.85),
+        ]
+        info = bot.expedition_battle_info(
+            np.zeros((1010, 542, 3), dtype=np.uint8), texts
+        )
+        self.assertIsNotNone(info)
+        self.assertEqual(info["phase"], "prep")
+        self.assertEqual(info["minions"], [])
+        bot.run_expedition_battle_step(info)
+        self.assertEqual(bot.clicks, [], "没有 100% 血条时不得点击任何怪物")
+
+    def test_prep_screenshot_never_treated_as_room(self):
+        if not os.path.exists(PREP):
+            self.skipTest("缺少 11-30 战斗准备页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        img = cv2.imread(PREP)
+        texts = bot._ocr_text_boxes(img, min_score=0.5)
+        self.assertIsNone(bot.expedition_page_info(img, texts), "战斗页不得判为组队房间")
+        self.assertIsNotNone(bot.expedition_battle_info(img, texts))
+
+
+if __name__ == "__main__":
+    unittest.main()
