@@ -2322,6 +2322,7 @@ class GameBot:
         历练大厅反复上滑找挑战按钮——这就是用户说的「卡在 BOSS 调整界面滑动」。
 
         判据全部用战斗页特有文字：
+          settlement — 「挑战成功」/「点击空白处继续」（小怪清完回房奖励层）
           dialog — 「怪物强化」或「开始挑战」
           prep   — 「剩余…时间」+「首领血量」+ 多个「100%」血条
         返回 {'img','phase',...} 或 None（不是战斗页）。
@@ -2333,6 +2334,19 @@ class GameBot:
         if texts is None:
             texts = self._ocr_text_boxes(img, min_score=0.5)
         h, _ = img.shape[:2]
+        # 小怪结算层盖在准备页 HUD 上：顶部「剩余时间/首领血量」仍在，
+        # 若不先识别会落入 prep 空等小怪血条（双人打不过清完小怪后卡死）。
+        settle_continue = next(
+            (t for t in texts if "空白" in t[0] and "继续" in t[0]), None
+        )
+        settle_title = next((t for t in texts if "挑战成功" in t[0]), None)
+        if settle_continue or settle_title:
+            return {
+                "img": img,
+                "phase": "settlement",
+                "continue": settle_continue,
+                "title": settle_title,
+            }
         buff = next((t for t in texts if "怪物强化" in t[0] or "怪物加强" in t[0]), None)
         start = next((t for t in texts if "开始挑战" in t[0]), None)
         timer = next(
@@ -2364,11 +2378,29 @@ class GameBot:
         }
 
     def run_expedition_battle_step(self, info):
-        """战斗页一步：弹窗点「开始挑战」；准备页先点小怪，绝不点 BOSS。
+        """战斗页一步：结算点空白继续；弹窗点「开始挑战」；准备页先点小怪，绝不点 BOSS。
 
         返回 True 表示本轮已处理，主循环 continue；任何情况下都不回退到
         「回基地 → 历练大厅 → 上滑找挑战按钮」的导航链（那会在弹窗上空滑）。
         """
+        if info.get("phase") == "settlement":
+            anchor = info.get("continue") or info.get("title")
+            if anchor:
+                pos = self._client_xy(anchor[1], anchor[2])
+            else:
+                # OCR 只认出结算态但漏坐标时，点客户区中部空白关掉奖励层
+                img = info.get("img")
+                h, w = (img.shape[:2] if img is not None else (1010, 542))
+                pos = self._client_xy(w // 2, int(h * 0.55))
+            if pos:
+                self.click(*pos)
+                self._log_throttled(
+                    "expedition.settlement",
+                    "[远征] 点击关闭「挑战成功」结算层",
+                )
+                time.sleep(0.2)
+            return True
+
         if info.get("phase") == "dialog":
             btn = info.get("start")
             if btn:

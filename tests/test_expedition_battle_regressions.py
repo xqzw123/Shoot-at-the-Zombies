@@ -1,7 +1,8 @@
 """远征战斗页回归：先点小怪调整，弹窗点开始挑战，不在弹窗上导航空滑。
 
 覆盖：真实准备页/强化弹窗截图识别、BOSS 与小怪按高度区分、
-      弹窗优先于房间判定、无小怪不点 BOSS、OCR 漏读按钮仍不回退导航。
+      弹窗优先于房间判定、无小怪不点 BOSS、OCR 漏读按钮仍不回退导航、
+      小怪「挑战成功」结算层不得误判成 prep 空等。
 """
 import ast
 import os
@@ -20,6 +21,15 @@ DIALOG = (
     "C:/Users/Administrator/.workbuddy/clipboard-images/"
     "clipboard-2026-11-30T14-39-26-454Z-cd07dda7.png"
 )
+SETTLE = os.path.join(ROOT, "screenshots", "expedition_minion_success_settle.png")
+
+
+def _imread(path):
+    img = cv2.imread(path)
+    if img is not None:
+        return img
+    data = np.fromfile(path, dtype=np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
 def _bot():
@@ -150,6 +160,36 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         texts = bot._ocr_text_boxes(img, min_score=0.5)
         self.assertIsNone(bot.expedition_page_info(img, texts), "战斗页不得判为组队房间")
         self.assertIsNotNone(bot.expedition_battle_info(img, texts))
+
+    def test_minion_success_settle_not_prep_wait(self):
+        """小怪结算层盖住准备页 HUD 时，不得空等小怪血条。"""
+        if not os.path.exists(SETTLE):
+            self.skipTest("缺少小怪结算截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        img = _imread(SETTLE)
+        self.assertIsNotNone(img)
+        info = bot.expedition_battle_info(img)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["phase"], "settlement")
+        self.assertTrue(
+            info.get("continue") or info.get("title"),
+            "应识别「点击空白处继续」或「挑战成功」",
+        )
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertTrue(bot.clicks, "应点击关闭结算层")
+        self.assertIn("expedition.settlement", bot._branch_log_state)
+        self.assertNotIn("expedition.prep.wait", bot._branch_log_state)
+
+    def test_settlement_phase_clicks_continue_text(self):
+        bot = _bot()
+        info = {
+            "phase": "settlement",
+            "continue": ("点击空白处继续", 272, 720, 0.86),
+            "title": ("挑战成功", 273, 426, 0.66),
+        }
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(bot.clicks, [(739 + 272, 271 + 720)])
 
 
 if __name__ == "__main__":
