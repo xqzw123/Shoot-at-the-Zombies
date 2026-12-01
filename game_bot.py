@@ -292,6 +292,11 @@ class GameBot:
         self.on_battle_count_changed = None
         self.expedition_in_team_max_time = time.time() + wait_time
         self.wait_time = wait_time
+        # 远征准备页：点首领试探冷却；占用弹窗后避开刚点过的小怪 x
+        self.EXPEDITION_BOSS_TRY_INTERVAL = 10.0
+        self._expedition_boss_try_ts = 0.0
+        self._expedition_last_minion_x = None
+        self._expedition_avoid_minion_x = None
         self.battle_count = 0
         self.last_battle_count_time = 0
         # 深渊挑战：本次运行已发起的挑战次数（点一次"挑战"算一次）
@@ -2322,9 +2327,11 @@ class GameBot:
         历练大厅反复上滑找挑战按钮——这就是用户说的「卡在 BOSS 调整界面滑动」。
 
         判据全部用战斗页特有文字：
-          settlement — 「挑战成功」/「点击空白处继续」（小怪清完回房奖励层）
-          dialog — 「怪物强化」或「开始挑战」
-          prep   — 「剩余…时间」+「首领血量」+ 多个「100%」血条
+          settlement — 「挑战成功」/「点击空白处继续」
+          dialog_busy — 「关卡正在挑战中」（队友已进）
+          dialog_locked — 「关卡尚未/尚末解锁」（首领未开）
+          dialog — 可点的「怪物强化」/「开始挑战」
+          prep — 「剩余…时间」+「首领血量」；附带 minions/boss/defeated
         返回 {'img','phase',...} 或 None（不是战斗页）。
         """
         if img is None:
@@ -2347,15 +2354,32 @@ class GameBot:
                 "continue": settle_continue,
                 "title": settle_title,
             }
+        busy = next(
+            (t for t in texts if "关卡" in t[0] and "挑战中" in t[0]), None
+        )
+        locked = next(
+            (t for t in texts if "关卡" in t[0] and "解锁" in t[0]), None
+        )
         buff = next((t for t in texts if "怪物强化" in t[0] or "怪物加强" in t[0]), None)
         start = next((t for t in texts if "开始挑战" in t[0]), None)
         timer = next(
             (t for t in texts if "剩余" in t[0] and "时间" in t[0]), None
         )
         top_hp = next((t for t in texts if "首领血量" in t[0]), None)
-        if not (buff or start or timer or top_hp):
+        if not (busy or locked or buff or start or timer or top_hp):
             return None
-        if buff or (start and not top_hp):
+        # 占用/未解锁条优先：弹窗背景仍有首领血量，「开始挑战」也可见但不能点。
+        if busy or locked or buff or (start and not top_hp):
+            if busy:
+                return {
+                    "img": img, "phase": "dialog_busy",
+                    "start": start, "buff": buff, "banner": busy,
+                }
+            if locked:
+                return {
+                    "img": img, "phase": "dialog_locked",
+                    "start": start, "buff": buff, "banner": locked,
+                }
             return {"img": img, "phase": "dialog", "start": start, "buff": buff}
         if not timer or not top_hp:
             return None
@@ -2370,15 +2394,43 @@ class GameBot:
             [t for t in fulls if t[2] > 0.55 * h], key=lambda t: -t[2]
         )
         boss = [t for t in fulls if t[2] <= 0.55 * h]
+        defeated = [
+            t for t in texts
+            if "击败" in t[0] and 0.55 * h < t[2] < 0.75 * h
+        ]
         # 血条掉到非 100% 时 fulls 为空，但仍是战斗页；必须继续返回 prep，
         # 否则会被队伍标签模板兜底判成房间，在战斗中误点准备/开始游戏。
         return {
             "img": img, "phase": "prep", "minions": minions,
-            "boss": boss, "timer": timer, "top": top_hp,
+            "boss": boss, "defeated": defeated,
+            "timer": timer, "top": top_hp,
         }
 
+    def _close_expedition_challenge_dialog(self):
+        """关掉怪物强化弹窗：模板关闭优先，否则点纸窗右上角 X 区域。"""
+        if self.find_click_close() or self.find_click_home_close():
+            time.sleep(0.2)
+            return True
+        pos = self._client_xy(500, 210)
+        if pos:
+            self.click(*pos)
+            time.sleep(0.2)
+            return True
+        return False
+
+    def _pick_expedition_minion(self, minions):
+        """选一只满血小怪；若刚遇到占用弹窗，优先换另一侧。"""
+        if not minions:
+            return None
+        avoid = self._expedition_avoid_minion_x
+        if avoid is not None:
+            others = [m for m in minions if abs(m[1] - avoid) > 80]
+            if others:
+                return others[0]
+        return minions[0]
+
     def run_expedition_battle_step(self, info):
-        """战斗页一步：结算点空白继续；弹窗点「开始挑战」；准备页先点小怪，绝不点 BOSS。
+        """战斗页一步：结算/弹窗分流/点小怪/冷却试首领。
 
         返回 True 表示本轮已处理，主循环 continue；任何情况下都不回退到
         「回基地 → 历练大厅 → 上滑找挑战按钮」的导航链（那会在弹窗上空滑）。
@@ -2401,7 +2453,27 @@ class GameBot:
                 time.sleep(0.2)
             return True
 
+        if info.get("phase") == "dialog_busy":
+            self._close_expedition_challenge_dialog()
+            if self._expedition_last_minion_x is not None:
+                self._expedition_avoid_minion_x = self._expedition_last_minion_x
+            self._log_throttled(
+                "expedition.dialog.busy",
+                "[远征] 关卡正在挑战中，关闭弹窗并改点另一小怪",
+            )
+            return True
+
+        if info.get("phase") == "dialog_locked":
+            self._close_expedition_challenge_dialog()
+            self._expedition_boss_try_ts = time.time()
+            self._log_throttled(
+                "expedition.dialog.locked",
+                "[远征] 关卡尚未解锁，关闭弹窗，10 秒后再试首领",
+            )
+            return True
+
         if info.get("phase") == "dialog":
+            self._expedition_avoid_minion_x = None
             btn = info.get("start")
             if btn:
                 pos = self._client_xy(btn[1], btn[2])
@@ -2419,9 +2491,10 @@ class GameBot:
 
         minions = info.get("minions") or []
         if minions:
-            t = minions[0]  # 最下方的小怪
+            t = self._pick_expedition_minion(minions)
             pos = self._client_xy(t[1], t[2] - 100)
             if pos:
+                self._expedition_last_minion_x = t[1]
                 self.click(*pos)
                 self._log_throttled(
                     "expedition.minion",
@@ -2429,8 +2502,31 @@ class GameBot:
                 )
                 time.sleep(0.2)
                 return True
+
+        boss = info.get("boss") or []
+        top = info.get("top")
+        now = time.time()
+        wait = self.EXPEDITION_BOSS_TRY_INTERVAL - (now - self._expedition_boss_try_ts)
+        if wait > 0:
+            self._log_throttled(
+                "expedition.boss.wait",
+                f"[远征] 无满血小怪，{int(wait)} 秒后再试首领",
+            )
+            return True
+        target = boss[0] if boss else top
+        if target:
+            pos = self._client_xy(target[1], target[2] - (40 if boss else 0))
+            if pos:
+                self._expedition_boss_try_ts = now
+                self.click(*pos)
+                self._log_throttled(
+                    "expedition.boss.try",
+                    f"[远征] 试探点击首领 (OCR @ {int(target[1])},{int(target[2])})",
+                )
+                time.sleep(0.2)
+                return True
         self._log_throttled(
-            "expedition.prep.wait", "[远征] 战斗准备页未见小怪血条，等待渲染（不点 BOSS）"
+            "expedition.prep.wait", "[远征] 战斗准备页未见可点目标，等待渲染"
         )
         return True
 

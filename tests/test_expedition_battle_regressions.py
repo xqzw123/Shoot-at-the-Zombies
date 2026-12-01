@@ -1,11 +1,12 @@
-"""远征战斗页回归：先点小怪调整，弹窗点开始挑战，不在弹窗上导航空滑。
+"""远征战斗页回归：小怪优先、弹窗分流、占用换目标、首领冷却试探。
 
 覆盖：真实准备页/强化弹窗截图识别、BOSS 与小怪按高度区分、
-      弹窗优先于房间判定、无小怪不点 BOSS、OCR 漏读按钮仍不回退导航、
-      小怪「挑战成功」结算层不得误判成 prep 空等。
+      弹窗优先于房间判定、OCR 漏读按钮仍不回退导航、
+      小怪结算层、关卡占用/未解锁弹窗、无满血小怪时冷却点首领。
 """
 import ast
 import os
+import time
 import unittest
 from unittest import mock
 
@@ -22,6 +23,9 @@ DIALOG = (
     "clipboard-2026-11-30T14-39-26-454Z-cd07dda7.png"
 )
 SETTLE = os.path.join(ROOT, "screenshots", "expedition_minion_success_settle.png")
+BUSY = os.path.join(ROOT, "screenshots", "expedition_dialog_busy.png")
+LOCKED = os.path.join(ROOT, "screenshots", "expedition_dialog_boss_locked.png")
+BOTH_DEAD = os.path.join(ROOT, "screenshots", "expedition_prep_both_defeated.png")
 
 
 def _imread(path):
@@ -41,9 +45,16 @@ def _bot():
     bot._ocr_load_failed = False
     bot._branch_log_state = {}
     bot.rich_mode = 1
+    bot.EXPEDITION_BOSS_TRY_INTERVAL = 10.0
+    bot._expedition_boss_try_ts = 0.0
+    bot._expedition_last_minion_x = None
+    bot._expedition_avoid_minion_x = None
     bot.clicks = []
     bot.click = lambda x, y, **kw: bot.clicks.append((x, y))
     bot.take_screenshot = lambda **kw: np.zeros((1010, 542, 3), dtype=np.uint8)
+    bot.find_click_close = lambda: False
+    bot.find_click_home_close = lambda: False
+    bot.find_click_start_challenge = lambda: None
     return bot
 
 
@@ -68,6 +79,8 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertIn("剩余", body)
         self.assertIn("首领血量", body)
         self.assertIn("怪物强化", body)
+        self.assertIn("挑战中", body)
+        self.assertIn("解锁", body)
         for stale in ("expedition-health-100.png", "expedition-team-2.png"):
             self.assertNotIn(stale, body)
 
@@ -107,18 +120,55 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertTrue(bot.run_expedition_battle_step(info))
         self.assertEqual(bot.clicks, [(739 + 152, 271 + 533)])
 
-    def test_prep_without_minions_never_clicks_boss(self):
+    def test_prep_without_minions_waits_boss_cooldown(self):
         bot = _bot()
+        bot._expedition_boss_try_ts = time.time()
         info = {"phase": "prep", "minions": [], "boss": [("100%", 273, 457, 0.9)]}
         self.assertTrue(bot.run_expedition_battle_step(info))
         self.assertEqual(bot.clicks, [])
-        self.assertIn("expedition.prep.wait", bot._branch_log_state)
+        self.assertIn("expedition.boss.wait", bot._branch_log_state)
+
+    def test_prep_without_minions_tries_boss_after_cooldown(self):
+        bot = _bot()
+        bot._expedition_boss_try_ts = 0.0
+        info = {"phase": "prep", "minions": [], "boss": [("100%", 273, 457, 0.9)]}
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(bot.clicks, [(739 + 273, 271 + 417)])
+        self.assertIn("expedition.boss.try", bot._branch_log_state)
 
     def test_dialog_clicks_start_challenge(self):
         bot = _bot()
         info = {"phase": "dialog", "start": ("开始挑战", 272, 824, 0.77)}
         self.assertTrue(bot.run_expedition_battle_step(info))
         self.assertEqual(bot.clicks, [(739 + 272, 271 + 824)])
+
+    def test_dialog_busy_closes_and_avoids_same_minion(self):
+        bot = _bot()
+        bot._expedition_last_minion_x = 152
+        info = {"phase": "dialog_busy", "banner": ("关卡正在挑战中", 272, 526, 0.8)}
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(bot._expedition_avoid_minion_x, 152)
+        self.assertIn("expedition.dialog.busy", bot._branch_log_state)
+        # 关闭走右上角兜底点击
+        self.assertTrue(bot.clicks)
+        # 下一轮应点另一侧小怪
+        bot.clicks.clear()
+        prep = {
+            "phase": "prep",
+            "minions": [("100%", 152, 633, 0.8), ("100%", 392, 633, 0.8)],
+            "boss": [("100%", 273, 457, 0.9)],
+        }
+        bot.run_expedition_battle_step(prep)
+        self.assertEqual(bot.clicks, [(739 + 392, 271 + 533)])
+
+    def test_dialog_locked_closes_and_starts_cooldown(self):
+        bot = _bot()
+        before = time.time()
+        info = {"phase": "dialog_locked", "banner": ("关卡尚未解锁", 273, 526, 0.8)}
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertGreaterEqual(bot._expedition_boss_try_ts, before)
+        self.assertIn("expedition.dialog.locked", bot._branch_log_state)
+        self.assertNotIn("expedition.dialog.start", bot._branch_log_state)
 
     def test_dialog_preempts_room_and_never_navigates(self):
         bot = _bot()
@@ -138,6 +188,7 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
     def test_battle_page_without_full_health_stays_prep(self):
         """血量掉出 100% 后仍须识别为战斗页，不能被队伍标签兜底判成房间。"""
         bot = _bot()
+        bot._expedition_boss_try_ts = time.time()  # 冷却中，避免点首领条
         texts = [
             ("剩余挑战时间29：36", 141, 81, 0.84),
             ("首领血量80%", 272, 105, 0.85),
@@ -149,7 +200,7 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertEqual(info["phase"], "prep")
         self.assertEqual(info["minions"], [])
         bot.run_expedition_battle_step(info)
-        self.assertEqual(bot.clicks, [], "没有 100% 血条时不得点击任何怪物")
+        self.assertEqual(bot.clicks, [])
 
     def test_prep_screenshot_never_treated_as_room(self):
         if not os.path.exists(PREP):
@@ -190,6 +241,39 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         }
         self.assertTrue(bot.run_expedition_battle_step(info))
         self.assertEqual(bot.clicks, [(739 + 272, 271 + 720)])
+
+    def test_busy_screenshot_not_clickable_dialog(self):
+        if not os.path.exists(BUSY):
+            self.skipTest("缺少占用弹窗截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        info = bot.expedition_battle_info(_imread(BUSY))
+        self.assertEqual(info["phase"], "dialog_busy")
+        bot.run_expedition_battle_step(info)
+        self.assertIn("expedition.dialog.busy", bot._branch_log_state)
+        self.assertNotIn("expedition.dialog.start", bot._branch_log_state)
+
+    def test_locked_screenshot_not_clickable_dialog(self):
+        if not os.path.exists(LOCKED):
+            self.skipTest("缺少首领未解锁弹窗截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        info = bot.expedition_battle_info(_imread(LOCKED))
+        self.assertEqual(info["phase"], "dialog_locked")
+        bot.run_expedition_battle_step(info)
+        self.assertIn("expedition.dialog.locked", bot._branch_log_state)
+        self.assertNotIn("expedition.dialog.start", bot._branch_log_state)
+
+    def test_both_defeated_screenshot_prep_no_minions(self):
+        if not os.path.exists(BOTH_DEAD):
+            self.skipTest("缺少双击败准备页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        info = bot.expedition_battle_info(_imread(BOTH_DEAD))
+        self.assertEqual(info["phase"], "prep")
+        self.assertEqual(info["minions"], [])
+        self.assertGreaterEqual(len(info.get("defeated") or []), 2)
+        self.assertTrue(info.get("boss"))
 
 
 if __name__ == "__main__":
