@@ -3094,7 +3094,7 @@ class GameBot:
         )
         return not in_room
 
-    def zhentu_navigate_to_lobby(self):
+    def zhentu_navigate_to_lobby(self, tag="征途"):
         """统一导航到历练大厅：不管当前在哪个页面都走同一条可靠路径。
 
         基地主页的「历练大厅」是建筑标签，和历练大厅页内的同名标签是两套模板；
@@ -3105,6 +3105,8 @@ class GameBot:
           3) 用基地主页专用双模板点「历练大厅」建筑
         底部 TAB 栏并非全局通用：只有基地主页/世界页有，历练大厅与房间页没有，
         所以不能只依赖 TAB，必须配合建筑标签模板。
+
+        tag 只影响日志前缀：远征模式复用这条链路时打印「[远征]」而非「[征途]」。
         """
         # 已在历练大厅：用返回箭头判据（征途卡片可能还在页面下方没露出）。
         # 若同时能看到征途锚点也直接算在大厅。
@@ -3117,7 +3119,7 @@ class GameBot:
         base_label = self.find_template("base-lilian-hall-2.png", 0.85) or \
                      self.find_template("base-lilian-hall-1.png", 0.85)
         if base_label:
-            print("[征途] 识别到基地主页，准备进入历练大厅")
+            print(f"[{tag}] 识别到基地主页，准备进入历练大厅")
         else:
             # 不在基地主页：先用底部「基地」TAB 回基地（TAB 在 y>900 才算数）
             tab = self.find_template("zhentu-tab.png", 0.85)
@@ -3128,7 +3130,7 @@ class GameBot:
         # 基地主页专用「历练大厅」建筑标签（双模板覆盖不同渲染状态）
         if self.click_first_template(["base-lilian-hall-1.png", "base-lilian-hall-2.png"]):
             time.sleep(0.8)
-            print("[征途] 已从基地主页进入历练大厅")
+            print(f"[{tag}] 已从基地主页进入历练大厅")
             return True
 
         # 兜底：旧导航（部分页面 experience.png 仍可命中）
@@ -3140,7 +3142,7 @@ class GameBot:
         ok = self.zhentu_in_lobby() or bool(
             self.find_zhentu_challenge_anchor() or self.find_zhentu_title())
         if not ok:
-            print("[征途] 导航到历练大厅未成功")
+            print(f"[{tag}] 导航到历练大厅未成功")
         return ok
 
     def zhentu_join_team(self):
@@ -4072,14 +4074,34 @@ class GameBot:
                 self._log_throttled("expedition.wait", f"[远征] 房间内等待（剩余 {remain} 秒）")
             return True
 
-        # 不在房间：退掉误入的环球队伍，再走原有入口链
+        # 不在房间：退掉误入的环球队伍，再走统一入口链路。
         if self.find_in_huanqiu_team():
             self.find_click_dont_battle_return()
-        self.find_click_base()
-        self.find_click_experience()
-        # 页面上划 200px 露出远征挑战按钮
-        self.swipe_up(200)
-        self.find_click_expedition_challenge()
+        # 12-01 实测：卡在主线/基地页时旧链路 find_click_experience() 用的是
+        # 历练大厅**页内**模板，在基地主页只有 0.32，永远进不去大厅；随后
+        # 固定上滑 200px 再找远征挑战，自然一直报「未找到挑战按钮」。
+        # 与征途模式共用已验证的导航（基地主页建筑标签 + 进入确认），
+        # 只在日志前缀上区分模式。
+        h = img.shape[0] if img is not None else 1010
+        looks_mainline = (
+            any(t[0] == "普通" and 0.15 * h < t[2] < 0.40 * h for t in texts)
+            and any("开始游戏" in t[0] and t[2] > 0.68 * h for t in texts)
+        )
+        if looks_mainline:
+            self._log_throttled(
+                "expedition.mainline", "[远征] 误入主线卡关页，回基地重进历练大厅"
+            )
+        if not self.zhentu_navigate_to_lobby(tag="远征"):
+            self._log_throttled("expedition.nav", "[远征] 未能进入历练大厅，等待重试")
+            return False
+        # 大厅内找远征挑战：旧版只上滑一次就放弃，卡片尚未露出时会空转到超时。
+        # 最多上滑 4 次（每次 200px），期间每帧都先尝试点击。
+        for _ in range(4):
+            if not self.running:
+                return False
+            if self.find_click_expedition_challenge():
+                return False
+            self.swipe_up(200)
         return False
 
     def _handle_esc(self):

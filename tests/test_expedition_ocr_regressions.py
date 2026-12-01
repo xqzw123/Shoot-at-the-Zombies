@@ -186,6 +186,42 @@ class TestExpeditionOcrRegressions(unittest.TestCase):
             self.assertTrue(bot.run_expedition_step(2))
         self.assertIn("expedition.fallback", bot._branch_log_state)
 
+    def test_not_in_room_uses_shared_lobby_navigation(self):
+        """12-01 卡在主线页：旧链路进不去历练大厅，必须复用征途的可靠导航。"""
+        bot = _bot()
+        bot._ocr_load_failed = True  # 黑帧无需真跑 OCR
+        bot.running = True
+        with mock.patch.object(bot, "expedition_battle_info", return_value=None), \
+             mock.patch.object(bot, "expedition_page_info", return_value=None), \
+             mock.patch.object(bot, "find_template", return_value=None), \
+             mock.patch.object(bot, "find_in_huanqiu_team", return_value=False), \
+             mock.patch.object(bot, "zhentu_navigate_to_lobby", return_value=True) as nav, \
+             mock.patch.object(bot, "find_click_base") as base, \
+             mock.patch.object(bot, "find_click_experience") as experience, \
+             mock.patch.object(bot, "find_click_expedition_challenge", return_value=False) as challenge, \
+             mock.patch.object(bot, "swipe_up") as swipe:
+            self.assertFalse(bot.run_expedition_step(2))
+        nav.assert_called_once_with(tag="远征")
+        base.assert_not_called()
+        experience.assert_not_called()
+        self.assertEqual(challenge.call_count, 4)
+        self.assertEqual(swipe.call_count, 4)
+
+    def test_lobby_navigation_failure_does_not_swipe_blindly(self):
+        bot = _bot()
+        bot._ocr_load_failed = True
+        bot.running = True
+        with mock.patch.object(bot, "expedition_battle_info", return_value=None), \
+             mock.patch.object(bot, "expedition_page_info", return_value=None), \
+             mock.patch.object(bot, "find_template", return_value=None), \
+             mock.patch.object(bot, "find_in_huanqiu_team", return_value=False), \
+             mock.patch.object(bot, "zhentu_navigate_to_lobby", return_value=False), \
+             mock.patch.object(bot, "find_click_expedition_challenge") as challenge, \
+             mock.patch.object(bot, "swipe_up") as swipe:
+            self.assertFalse(bot.run_expedition_step(2))
+        challenge.assert_not_called()
+        swipe.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
