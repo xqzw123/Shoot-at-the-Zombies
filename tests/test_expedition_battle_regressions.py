@@ -120,18 +120,80 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertTrue(bot.run_expedition_battle_step(info))
         self.assertEqual(bot.clicks, [(739 + 152, 271 + 533)])
 
-    def test_prep_without_minions_waits_boss_cooldown(self):
+    def test_prep_occluded_minions_blind_clicks_left_slot(self):
+        """皮肤挡住血条导致 OCR 无 100% 时，仍应盲点左侧小怪槽。"""
+        bot = _bot()
+        img = np.zeros((1010, 542, 3), dtype=np.uint8)
+        info = {
+            "phase": "prep",
+            "img": img,
+            "minions": [],
+            "defeated": [],
+            "boss": [("100%", 273, 457, 0.9)],
+        }
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(len(bot.clicks), 1)
+        cx, cy = bot.clicks[0]
+        self.assertLess(cx - 739, 542 // 2, "应先点左侧槽")
+        self.assertAlmostEqual(cy, 271 + 633 - 100, delta=30)
+        self.assertIn("expedition.minion", bot._branch_log_state)
+
+    def test_prep_busy_then_blind_clicks_opposite_slot(self):
+        """点到占用后，即便对侧无 OCR 血条，也应改点另一侧槽位。"""
+        bot = _bot()
+        bot._expedition_last_minion_x = 152
+        bot.run_expedition_battle_step(
+            {"phase": "dialog_busy", "banner": ("关卡正在挑战中", 272, 526, 0.8)}
+        )
+        self.assertEqual(bot._expedition_avoid_minion_x, 152)
+        bot.clicks.clear()
+        img = np.zeros((1010, 542, 3), dtype=np.uint8)
+        bot.run_expedition_battle_step({
+            "phase": "prep",
+            "img": img,
+            "minions": [],
+            "defeated": [],
+            "boss": [("100%", 273, 457, 0.9)],
+        })
+        self.assertEqual(len(bot.clicks), 1)
+        self.assertGreater(bot.clicks[0][0] - 739, 542 // 2, "应改点右侧槽")
+
+    def test_prep_skips_defeated_side_slot(self):
+        """一侧已击败时，盲点只打另一侧，不点击败位。"""
+        bot = _bot()
+        img = np.zeros((1010, 542, 3), dtype=np.uint8)
+        bot.run_expedition_battle_step({
+            "phase": "prep",
+            "img": img,
+            "minions": [],
+            "defeated": [("已击败", 152, 633, 0.8)],
+            "boss": [("100%", 273, 457, 0.9)],
+        })
+        self.assertEqual(len(bot.clicks), 1)
+        self.assertGreater(bot.clicks[0][0] - 739, 542 // 2, "左侧已击败，应点右侧")
+
+    def test_prep_both_defeated_waits_boss_cooldown(self):
         bot = _bot()
         bot._expedition_boss_try_ts = time.time()
-        info = {"phase": "prep", "minions": [], "boss": [("100%", 273, 457, 0.9)]}
+        info = {
+            "phase": "prep",
+            "minions": [],
+            "defeated": [("已击败", 152, 633, 0.8), ("已击败", 392, 633, 0.8)],
+            "boss": [("100%", 273, 457, 0.9)],
+        }
         self.assertTrue(bot.run_expedition_battle_step(info))
         self.assertEqual(bot.clicks, [])
         self.assertIn("expedition.boss.wait", bot._branch_log_state)
 
-    def test_prep_without_minions_tries_boss_after_cooldown(self):
+    def test_prep_both_defeated_tries_boss_after_cooldown(self):
         bot = _bot()
         bot._expedition_boss_try_ts = 0.0
-        info = {"phase": "prep", "minions": [], "boss": [("100%", 273, 457, 0.9)]}
+        info = {
+            "phase": "prep",
+            "minions": [],
+            "defeated": [("已击败", 152, 633, 0.8), ("已击败", 392, 633, 0.8)],
+            "boss": [("100%", 273, 457, 0.9)],
+        }
         self.assertTrue(bot.run_expedition_battle_step(info))
         self.assertEqual(bot.clicks, [(739 + 273, 271 + 417)])
         self.assertIn("expedition.boss.try", bot._branch_log_state)
@@ -200,7 +262,9 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertEqual(info["phase"], "prep")
         self.assertEqual(info["minions"], [])
         bot.run_expedition_battle_step(info)
-        self.assertEqual(bot.clicks, [])
+        # 无满血 OCR 时盲点小怪槽；冷却中仍不得点首领
+        self.assertEqual(len(bot.clicks), 1)
+        self.assertNotIn("expedition.boss.try", bot._branch_log_state)
 
     def test_prep_screenshot_never_treated_as_room(self):
         if not os.path.exists(PREP):

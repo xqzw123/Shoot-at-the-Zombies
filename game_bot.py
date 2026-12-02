@@ -2458,6 +2458,29 @@ class GameBot:
             return True
         return False
 
+    def _expedition_slot_minions(self, img=None):
+        """左右小怪槽位兜底锚点（血条被皮肤特效挡住、OCR 读不到 100% 时用）。"""
+        if img is not None:
+            h, w = img.shape[:2]
+        else:
+            h, w = 1010, 542
+        y = int(0.627 * h)  # 约等于实测小怪血条 y≈633/1010
+        return [("slot", int(0.28 * w), y, 0.0), ("slot", int(0.72 * w), y, 0.0)]
+
+    def _merge_expedition_minion_targets(self, minions, defeated, img=None):
+        """OCR 满血条优先；未双击败时补齐缺失侧的固定槽位。"""
+        targets = list(minions or [])
+        dead = list(defeated or [])
+        if len(dead) >= 2:
+            return targets
+        for slot in self._expedition_slot_minions(img):
+            if any(abs(m[1] - slot[1]) < 80 for m in targets):
+                continue
+            if any(abs(d[1] - slot[1]) < 80 for d in dead):
+                continue
+            targets.append(slot)
+        return targets
+
     def _pick_expedition_minion(self, minions):
         """选一只满血小怪；若刚遇到占用弹窗，优先换另一侧。"""
         if not minions:
@@ -2529,16 +2552,19 @@ class GameBot:
             self.find_click_start_challenge()
             return True
 
-        minions = info.get("minions") or []
+        minions = self._merge_expedition_minion_targets(
+            info.get("minions"), info.get("defeated"), info.get("img")
+        )
         if minions:
             t = self._pick_expedition_minion(minions)
             pos = self._client_xy(t[1], t[2] - 100)
             if pos:
                 self._expedition_last_minion_x = t[1]
                 self.click(*pos)
+                kind = "OCR 100%" if t[0] == "100%" else "槽位兜底"
                 self._log_throttled(
                     "expedition.minion",
-                    f"[远征] 先点小怪调整 (OCR 100% @ {int(t[1])},{int(t[2])})",
+                    f"[远征] 先点小怪调整 ({kind} @ {int(t[1])},{int(t[2])})",
                 )
                 time.sleep(0.2)
                 return True
