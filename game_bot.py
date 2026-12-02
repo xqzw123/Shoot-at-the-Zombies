@@ -4549,10 +4549,10 @@ class GameBot:
                 if self.rich_mode == 1:
                     # 先找是不是在招募中
                     self.find_click_recruitment()
-                    # 是否在环球队伍 等6秒
+                    # 是否在环球队伍 等30秒（房主开局）
                     in_huanqiu_team = self.find_in_huanqiu_team()
                     if in_huanqiu_team:
-                        time.sleep(6)
+                        time.sleep(30)
                     # 先确定位置
                     start_button = self.find_click_start_button()
                     if not start_button:
