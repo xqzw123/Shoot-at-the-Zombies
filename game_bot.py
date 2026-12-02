@@ -218,6 +218,30 @@ def derivative_choices_for(skill_name):
     return collapse_derivative_labels(SKILL_DERIVATIVES.get(skill_name, []))
 
 
+# 寰球征途 G1–G4 → 房间标题模板。G2 冰封实验室模板周五补截图后再裁。
+ZHENTU_G_ORDER = ("G1", "G2", "G3", "G4")
+ZHENTU_G_MAP = {
+    "G1": ("zhentu-title-beast.png",),                          # 巨兽巢穴
+    "G2": ("zhentu-title-lab.png",),                            # 冰封实验室（缺模板）
+    "G3": ("zhentu-title-deep-a.png", "zhentu-title-deep-b.png"),  # 深海遗迹
+    "G4": ("zhentu-title-mist.png",),                           # 雾隐秘坛
+}
+
+
+def zhentu_titles_for_gs(allowed_gs, template_dir="templates"):
+    """按勾选档位展开标题模板；缺文件的档位跳过（返回 templates, missing）。"""
+    templates, missing = [], []
+    for g in ZHENTU_G_ORDER:
+        if g not in allowed_gs:
+            continue
+        for name in ZHENTU_G_MAP[g]:
+            if os.path.isfile(os.path.join(template_dir, name)):
+                templates.append(name)
+            else:
+                missing.append((g, name))
+    return templates, missing
+
+
 class GameBot:
     def __init__(
         self,
@@ -239,6 +263,7 @@ class GameBot:
         friend_invite_enabled=False,
         friend_name="",
         mutual_start_role="invite",
+        zhentu_allowed_gs=None,
     ):
         self.running = True
         # 单步调试模式：主循环每轮开头阻塞在 step_event，由 GUI 点"下一步"放行一轮。
@@ -315,6 +340,10 @@ class GameBot:
         # 不再跑房间判定/入口链路，避免按钮状态短暂落空时误去大厅上滑刷卡片。
         self.zhentu_ready_waiting = False
         self.zhentu_ready_wait_logged = False
+        # 征途副本过滤：只接受勾选的 Gx；默认全选（与旧行为一致）。
+        raw_gs = zhentu_allowed_gs if zhentu_allowed_gs else list(ZHENTU_G_ORDER)
+        self.zhentu_allowed_gs = [g for g in ZHENTU_G_ORDER if g in set(raw_gs)]
+        # 标题模板列表在 template_dir 定好后再填（见下方）。
 
         # 元素试炼：本次运行已完成轮数、次数用完日志去重
         self.element_count = 0
@@ -347,6 +376,17 @@ class GameBot:
             self.template_dir = os.path.join(sys._MEIPASS, "templates")
         else:
             self.template_dir = "templates"
+
+        self.zhentu_title_templates, zhentu_missing = zhentu_titles_for_gs(
+            self.zhentu_allowed_gs, self.template_dir
+        )
+        if mode == 6:
+            print("[征途] 已勾选档位: " + ",".join(self.zhentu_allowed_gs or ["(无)"]))
+            if zhentu_missing:
+                print(
+                    "[征途] 缺少标题模板，对应档位暂无法识别: "
+                    + ", ".join("%s(%s)" % (g, n) for g, n in zhentu_missing)
+                )
 
         self.mode = mode
 
@@ -3015,7 +3055,7 @@ class GameBot:
         return False
 
     def zhentu_verify_room_title(self, retries=4, interval=0.4):
-        """房间标题白名单校验：命中任一征途副本标题才认为在征途房间。
+        """房间标题白名单校验：命中已勾选 Gx 对应标题才留下。
 
         房间按钮、「远征一队/二队」标签在征途/远征完全通用，无法区分；
         只有副本标题能区分。模板必须只裁标题文字，不能带下方那条会实时
@@ -3023,17 +3063,17 @@ class GameBot:
         退出重进（实测旧模板在巨兽巢穴/雾隐秘坛房间只有 0.45）。
         纯标题模板实测 0.96~1.0，远征房间（黑暗修道院）<0.47，阈值 0.85 有余量。
 
+        白名单来自 GUI 勾选的 G1–G4（self.zhentu_title_templates）；
+        未勾选或缺模板的档位不会命中 → 退出重进。
+
         判定采用双轮确认（非对称）：
-          判定"是征途" — 任一轮命中即通过，快速放行；
-          判定"非征途" — 需两轮都未命中，中间等 0.8s 让画面稳定，
+          判定"是目标" — 任一轮命中即通过，快速放行；
+          判定"非目标" — 需两轮都未命中，中间等 0.8s 让画面稳定，
                         避免刚入队标题未渲染/弹窗遮挡的单帧抖动造成误退。
         """
-        titles = (
-            "zhentu-title-beast.png",    # 巨兽巢穴
-            "zhentu-title-deep-a.png",   # 深海遗迹
-            "zhentu-title-deep-b.png",   # 深海遗迹（另一渲染状态）
-            "zhentu-title-mist.png",     # 雾隐秘坛
-        )
+        titles = getattr(self, "zhentu_title_templates", None) or ()
+        if not titles:
+            return False
         for round_idx in range(2):
             for attempt in range(retries):
                 if not self.running:
@@ -4661,7 +4701,7 @@ class GameBot:
                     # 先用副本标题白名单确认，非征途房间直接退出重进，
                     # 避免在远征房间反复重加（不出票但会一直打错副本）。
                     if not self.zhentu_verify_room_title():
-                        print("[征途] 房间标题非征途副本，疑似误入远征，退出重进")
+                        print("[征途] 房间标题不在已勾选档位内，退出重进")
                         self.zhentu_leave_wrong_room()
                         continue
                     print("[征途] 检测到房主状态(开始游戏)，重新组队大厅快速加入")
@@ -4683,9 +4723,9 @@ class GameBot:
                     or self.find_template("expedition-team-hall.png", 0.7)
                 ):
                     # 房间按钮、队伍标签在征途/远征完全通用，只有副本标题能区分。
-                    # 被踢出后快速加入可能落到远征房间：白名单未命中就退出重进。
+                    # 未勾选档位 / 误入远征：白名单未命中就退出重进。
                     if not self.zhentu_verify_room_title():
-                        print("[征途] 房间标题非征途副本，疑似误入远征，退出重进")
+                        print("[征途] 房间标题不在已勾选档位内，退出重进")
                         self.zhentu_leave_wrong_room()
                         continue
                     self.find_click_expedition_continue()
@@ -4830,6 +4870,15 @@ class GameBotGUI:
                     # 加载秒退模式
                     quick_exit = config.get("quick_exit", False)
                     self.quick_exit_var.set(quick_exit)
+                    # 征途 G1–G4 勾选（缺省全开，与旧「任意征途副本都进」一致）
+                    saved_gs = config.get("zhentu_allowed_gs")
+                    if isinstance(saved_gs, list) and saved_gs:
+                        selected = set(saved_gs)
+                        for g, var in self.zhentu_g_vars.items():
+                            var.set(g in selected)
+                    else:
+                        for var in self.zhentu_g_vars.values():
+                            var.set(True)
                     # 加载后台模式
                     background_mode = config.get("background_mode", True)
                     self.background_mode_var.set(background_mode)
@@ -4897,6 +4946,9 @@ class GameBotGUI:
                 "battle_time": self.battle_time_var.get(),
                 "recruit_click_interval": self.recruit_interval_var.get(),
                 "exclude_element_ammo": self.exclude_ammo_var.get(),
+                "zhentu_allowed_gs": [
+                    g for g in ZHENTU_G_ORDER if self.zhentu_g_vars[g].get()
+                ],
                 "priority_skills": [var.get() for var in self.priority_skill_vars],
                 "priority_derivatives": self._collect_priority_derivatives(),
             }
@@ -4938,6 +4990,17 @@ class GameBotGUI:
         )
         self.mode_combo.grid(row=1, column=1, padx=10, pady=5, sticky=tk.W)
         self.mode_combo.bind("<<ComboboxSelected>>", self.on_mode_changed)
+
+        # 征途副本勾选：模式正下方一排 G1–G4，仅寰球征途显示（占用 row=2）
+        self.zhentu_g_label = ttk.Label(self.root, text="征途副本:")
+        self.zhentu_g_frame = ttk.Frame(self.root)
+        self.zhentu_g_vars = {}
+        for g in ZHENTU_G_ORDER:
+            var = tk.BooleanVar(value=True)
+            self.zhentu_g_vars[g] = var
+            ttk.Checkbutton(self.zhentu_g_frame, text=g, variable=var).pack(
+                side=tk.LEFT, padx=5
+            )
 
         # 消费模式选择（环球/普通远征显示；普通远征不支持单人，隐藏土豪单人项）
         self.rich_mode_label = ttk.Label(self.root, text="消费模式:")
@@ -5280,10 +5343,12 @@ class GameBotGUI:
             messagebox.showerror("导出日志", "导出失败：%s" % exc)
 
     def on_mode_changed(self, event):
-        """模式选择事件，控制土豪/穷B单选框和秒退选项显示"""
+        """模式选择事件，控制土豪/穷B单选框、征途勾选和秒退选项显示"""
         mode = self.mode_var.get()
         # 仅环球、普通远征显示消费模式选项
         if mode in ["环球", "普通远征"]:
+            self.zhentu_g_label.grid_remove()
+            self.zhentu_g_frame.grid_remove()
             self.rich_mode_label.grid(row=2, column=0, padx=10, pady=5, sticky=tk.W)
             self.rich_mode_frame.grid(row=2, column=1, columnspan=2, padx=10, pady=5, sticky=tk.W)
             # 远征不支持单人/互环：隐藏并回退到出票模式，避免旧配置仍按单人逻辑跑
@@ -5295,9 +5360,16 @@ class GameBotGUI:
             else:
                 self.rich_single_radio.pack(side=tk.LEFT, padx=5, before=self.rich_poor_radio)
                 self.rich_mutual_radio.pack(side=tk.LEFT, padx=5, before=self.rich_normal_radio)
+        elif mode == "寰球征途":
+            self.rich_mode_label.grid_remove()
+            self.rich_mode_frame.grid_remove()
+            self.zhentu_g_label.grid(row=2, column=0, padx=10, pady=5, sticky=tk.W)
+            self.zhentu_g_frame.grid(row=2, column=1, columnspan=2, padx=10, pady=5, sticky=tk.W)
         else:
             self.rich_mode_label.grid_remove()
             self.rich_mode_frame.grid_remove()
+            self.zhentu_g_label.grid_remove()
+            self.zhentu_g_frame.grid_remove()
 
         # 仅主线显示秒退选项；普通远征已取消秒退
         if mode == "主线":
@@ -5336,9 +5408,28 @@ class GameBotGUI:
             rich_mode = self.rich_mode_var.get()
             quick_exit = self.quick_exit_var.get()
             # 寰球征途只走组队大厅快速加入：不出票、不秒退，避免旧配置残留影响
+            zhentu_gs = [
+                g for g in ZHENTU_G_ORDER if self.zhentu_g_vars[g].get()
+            ]
             if mode == 6:
                 rich_mode = 0
                 quick_exit = False
+                if not zhentu_gs:
+                    messagebox.showerror("错误", "请至少勾选一个征途副本（G1–G4）")
+                    return
+                titles, missing = zhentu_titles_for_gs(zhentu_gs)
+                if not titles:
+                    messagebox.showerror(
+                        "错误",
+                        "已勾选档位尚无标题模板可用。\n"
+                        "G2 冰封实验室周五补截图后再选；请先勾选 G1/G3/G4。",
+                    )
+                    return
+                if missing:
+                    print(
+                        "[征途] 启动：已勾选但缺模板的档位将跳过识别: "
+                        + ", ".join(g for g, _ in missing)
+                    )
             # 普通/困难远征 11-30 起取消秒退，避免 config 里 quick_exit=true 残留生效
             if mode in (2, 3):
                 quick_exit = False
@@ -5400,6 +5491,7 @@ class GameBotGUI:
                 False,
                 friend_invite_enabled,
                 friend_name,
+                zhentu_allowed_gs=zhentu_gs if mode == 6 else None,
             )
             self.bot.on_battle_count_changed = self._update_battle_count
             # 正确识别/点击依赖固定客户区尺寸，开始前必须先调整

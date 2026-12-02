@@ -33,13 +33,24 @@ def _method_source(class_name: str, method_name: str) -> str:
     raise AssertionError("找不到 %s.%s" % (class_name, method_name))
 
 
+_DEFAULT_ZHENTU_TITLES = (
+    "zhentu-title-beast.png",
+    "zhentu-title-deep-a.png",
+    "zhentu-title-deep-b.png",
+    "zhentu-title-mist.png",
+)
+
+
 def _bind_method(method_name: str):
     src = _method_source("GameBot", method_name)
     wrapped = "class _Stub:\n" + textwrap.indent(src, "    ")
-    ns = {"time": time}
+    ns = {"time": time, "os": os}
     exec(compile(wrapped, GAME_BOT_PATH, "exec"), ns)
     stub = ns["_Stub"]()
     stub.running = True  # 真实实例默认运行状态
+    # 验房白名单：真实 __init__ 会按勾选 Gx 填充；stub 默认等同旧「全开」
+    stub.zhentu_title_templates = list(_DEFAULT_ZHENTU_TITLES)
+    stub.zhentu_allowed_gs = ["G1", "G2", "G3", "G4"]
     return stub
 
 
@@ -285,8 +296,22 @@ class TestZhentuGuiAndConfig(unittest.TestCase):
         self.assertIn("quick_exit = False", block)
 
     def test_mode6_hides_ticket_and_quick_exit_controls(self):
-        # 寰球征途不在消费模式/秒退的显示名单里
-        self.assertNotIn("寰球征途", _method_source("GameBotGUI", "on_mode_changed"))
+        # 消费模式仍只有环球/远征；征途改显示 G1–G4 勾选行
+        src = _method_source("GameBotGUI", "on_mode_changed")
+        self.assertIn('if mode in ["环球", "普通远征"]:', src)
+        self.assertIn('mode == "寰球征途"', src)
+        self.assertIn("zhentu_g_frame", src)
+
+    def test_g_checkbox_config_and_start_wiring(self):
+        src = _game_bot_source()
+        self.assertIn("ZHENTU_G_MAP", src)
+        self.assertIn("zhentu-title-lab.png", src)  # G2 预留
+        self.assertIn("zhentu_g_vars", _method_source("GameBotGUI", "create_widgets"))
+        self.assertIn("zhentu_allowed_gs", _method_source("GameBotGUI", "save_config"))
+        self.assertIn("zhentu_allowed_gs", _method_source("GameBotGUI", "load_config"))
+        start = _method_source("GameBotGUI", "start_bot")
+        self.assertIn("zhentu_allowed_gs=", start)
+        self.assertIn("请至少勾选一个征途副本", start)
 
 
 class TestZhentuTemplatesOnScreenshots(unittest.TestCase):
@@ -490,6 +515,23 @@ class TestZhentuRoomTitleWhitelist(unittest.TestCase):
                                side_effect=lambda name, threshold=0.8: (10, 20)
                                if name == "zhentu-title-mist.png" else None):
             self.assertTrue(bot.zhentu_verify_room_title())
+
+    def test_verify_rejects_unchecked_dungeon(self):
+        """只勾 G1 时，雾隐秘坛标题命中也不能留下。"""
+        bot = _bind_method("zhentu_verify_room_title")
+        bot.zhentu_title_templates = ["zhentu-title-beast.png"]
+        with mock.patch.object(bot, "find_template", create=True,
+                               side_effect=lambda name, threshold=0.8: (10, 20)
+                               if name == "zhentu-title-mist.png" else None), \
+             mock.patch.object(bot, "_wait_render", create=True):
+            self.assertFalse(bot.zhentu_verify_room_title(retries=1, interval=0.1))
+
+    def test_verify_empty_templates_rejects(self):
+        bot = _bind_method("zhentu_verify_room_title")
+        bot.zhentu_title_templates = []
+        with mock.patch.object(bot, "find_template", create=True) as find:
+            self.assertFalse(bot.zhentu_verify_room_title())
+            find.assert_not_called()
 
     def test_verify_retries_before_rejecting(self):
         """判定非征途房间需双轮确认：每轮重试 + 轮间等待，避免单帧抖动误退。
