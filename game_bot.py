@@ -4134,14 +4134,26 @@ class GameBot:
         if not self.zhentu_navigate_to_lobby(tag="远征"):
             self._log_throttled("expedition.nav", "[远征] 未能进入历练大厅，等待重试")
             return False
-        # 大厅内找远征挑战：旧版只上滑一次就放弃，卡片尚未露出时会空转到超时。
-        # 最多上滑 4 次（每次 200px），期间每帧都先尝试点击。
+        # 大厅顶部是环球「挑战」；远征挑战模板易误命中该按钮。
+        # 旧链路固定先 swipe_up(200) 再点；改成「先点后滑」后会反复进环球、看不到滑动。
+        # 这里恢复先上滑再点；若仍误进环球则退出并继续上滑找远征卡片。
         for _ in range(4):
             if not self.running:
                 return False
-            if self.find_click_expedition_challenge():
-                return False
             self.swipe_up(200)
+            time.sleep(0.35)
+            if not self.find_click_expedition_challenge():
+                continue
+            time.sleep(0.8)
+            if self.find_in_huanqiu_team():
+                self._log_throttled(
+                    "expedition.misclick_huanqiu",
+                    "[远征] 挑战误进环球房间，退出后继续上滑",
+                )
+                self.find_click_dont_battle_return()
+                time.sleep(0.5)
+                continue
+            return False
         return False
 
     def _handle_esc(self):

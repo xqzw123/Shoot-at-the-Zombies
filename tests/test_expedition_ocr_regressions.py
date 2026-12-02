@@ -199,13 +199,69 @@ class TestExpeditionOcrRegressions(unittest.TestCase):
              mock.patch.object(bot, "find_click_base") as base, \
              mock.patch.object(bot, "find_click_experience") as experience, \
              mock.patch.object(bot, "find_click_expedition_challenge", return_value=False) as challenge, \
-             mock.patch.object(bot, "swipe_up") as swipe:
+             mock.patch.object(bot, "swipe_up") as swipe, \
+             mock.patch("time.sleep"):
             self.assertFalse(bot.run_expedition_step(2))
         nav.assert_called_once_with(tag="远征")
         base.assert_not_called()
         experience.assert_not_called()
         self.assertEqual(challenge.call_count, 4)
         self.assertEqual(swipe.call_count, 4)
+
+    def test_lobby_swipes_before_clicking_challenge(self):
+        """大厅顶部是环球挑战；必须先上滑再点，否则会误进环球且看不到滑动。"""
+        bot = _bot()
+        bot._ocr_load_failed = True
+        bot.running = True
+        order = []
+
+        def swipe(*_a, **_k):
+            order.append("swipe")
+
+        def challenge():
+            order.append("challenge")
+            return True
+
+        with mock.patch.object(bot, "expedition_battle_info", return_value=None), \
+             mock.patch.object(bot, "expedition_page_info", return_value=None), \
+             mock.patch.object(bot, "find_template", return_value=None), \
+             mock.patch.object(bot, "find_in_huanqiu_team", return_value=False), \
+             mock.patch.object(bot, "zhentu_navigate_to_lobby", return_value=True), \
+             mock.patch.object(bot, "find_click_expedition_challenge", side_effect=challenge), \
+             mock.patch.object(bot, "swipe_up", side_effect=swipe), \
+             mock.patch("time.sleep"):
+            self.assertFalse(bot.run_expedition_step(2))
+        self.assertGreaterEqual(len(order), 2)
+        self.assertEqual(order[0], "swipe")
+        self.assertEqual(order[1], "challenge")
+
+    def test_misclick_huanqiu_continues_swiping(self):
+        """点到环球房间后应退出并继续上滑，不能当成远征入口成功返回。"""
+        bot = _bot()
+        bot._ocr_load_failed = True
+        bot.running = True
+        clicks = {"n": 0}
+
+        def challenge():
+            clicks["n"] += 1
+            return True
+
+        # 进大厅前检查 False；第一次点挑战后 True（误进）；第二次 False（进对）
+        huanqiu_checks = iter([False, True, False])
+
+        with mock.patch.object(bot, "expedition_battle_info", return_value=None), \
+             mock.patch.object(bot, "expedition_page_info", return_value=None), \
+             mock.patch.object(bot, "find_template", return_value=None), \
+             mock.patch.object(bot, "find_in_huanqiu_team", side_effect=lambda: next(huanqiu_checks, False)), \
+             mock.patch.object(bot, "zhentu_navigate_to_lobby", return_value=True), \
+             mock.patch.object(bot, "find_click_expedition_challenge", side_effect=challenge), \
+             mock.patch.object(bot, "find_click_dont_battle_return") as leave, \
+             mock.patch.object(bot, "swipe_up") as swipe, \
+             mock.patch("time.sleep"):
+            self.assertFalse(bot.run_expedition_step(2))
+        self.assertEqual(clicks["n"], 2)
+        leave.assert_called_once()
+        self.assertGreaterEqual(swipe.call_count, 2)
 
     def test_lobby_navigation_failure_does_not_swipe_blindly(self):
         bot = _bot()
