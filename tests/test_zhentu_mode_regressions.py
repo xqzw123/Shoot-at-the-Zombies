@@ -433,11 +433,13 @@ class UnifiedNavigationTests(unittest.TestCase):
 
     def test_navigation_method_uses_base_specific_templates(self):
         src = _method_source("GameBot", "zhentu_navigate_to_lobby")
-        # 必须先用底部「基地」TAB 回基地，再用基地专用历练大厅双模板
+        # 直接点底部「基地」TAB 回基地，再用基地专用历练大厅双模板
         self.assertIn('"base-lilian-hall-1.png"', src)
         self.assertIn('"base-lilian-hall-2.png"', src)
-        self.assertIn('"zhentu-tab.png"', src)
         self.assertIn('"base.png"', src)
+        self.assertIn('"base-2.png"', src)
+        # 不再依赖 zhentu-tab 门控（主线卡关页常命中不了 → 进厅死循环）
+        self.assertNotIn('"zhentu-tab.png"', src)
 
     def test_main_loop_other_page_uses_unified_navigation(self):
         main_loop = _method_source("GameBot", "main_loop")
@@ -657,12 +659,72 @@ class TestZhentuRoomTitleWhitelist(unittest.TestCase):
         self.assertIn("continue", block[nav:join])
 
     def test_tab_position_guard_requires_bottom_area(self):
-        """zhentu-tab 小模板会在地面纹理假命中，必须校验位置在屏幕底部。"""
+        """base 模板也可能假命中，点之前必须校验位置在屏幕底部。"""
         nav = _method_source("GameBot", "zhentu_navigate_to_lobby")
-        self.assertIn('find_template("zhentu-tab.png", 0.85)', nav)
         self.assertIn("> 880", nav)
-        # 不能只看 tab 就点 base，必须先有基地建筑标签佐证
+        self.assertIn('"base.png"', nav)
         self.assertIn("base-lilian-hall-2.png", nav)
+        # 兜底点基地后必须同轮重试建筑标签，不能只靠 experience.png
+        fallback = nav.index("self.find_click_base()")
+        retry = nav.index('"base-lilian-hall-1.png"', fallback)
+        self.assertLess(fallback, retry)
+
+    def test_navigate_clicks_base_without_zhentu_tab(self):
+        """主线卡关页无 zhentu-tab 时仍应点基地 TAB，再点历练大厅建筑。"""
+        bot = _bind_method("zhentu_navigate_to_lobby")
+        bot.game_window = (100, 50)
+        clicks = []
+
+        def fake_find(name, threshold=0.8):
+            if name in ("base.png", "base-2.png"):
+                return (150, 50 + 920)  # 相对 y=920 > 880
+            return None
+
+        def fake_click_first(names, sleep_after=0.05):
+            if "base-lilian-hall-1.png" in names:
+                clicks.append("lilian")
+                return True
+            return False
+
+        with mock.patch.object(bot, "zhentu_in_lobby", create=True, return_value=False), \
+             mock.patch.object(bot, "find_zhentu_challenge_anchor", create=True, return_value=None), \
+             mock.patch.object(bot, "find_zhentu_title", create=True, return_value=None), \
+             mock.patch.object(bot, "find_template", create=True, side_effect=fake_find), \
+             mock.patch.object(bot, "click", create=True) as click, \
+             mock.patch.object(bot, "click_first_template", create=True, side_effect=fake_click_first), \
+             mock.patch.object(bot, "find_click_base", create=True) as base_fb, \
+             mock.patch.object(bot, "find_click_experience", create=True) as exp, \
+             mock.patch("time.sleep"):
+            self.assertTrue(bot.zhentu_navigate_to_lobby(tag="远征"))
+        click.assert_called_once_with(150, 970)
+        self.assertEqual(clicks, ["lilian"])
+        base_fb.assert_not_called()
+        exp.assert_not_called()
+
+    def test_navigate_retries_lilian_after_find_click_base(self):
+        """兜底点到基地后必须同轮重试建筑标签，不能只走 experience.png。"""
+        bot = _bind_method("zhentu_navigate_to_lobby")
+        bot.game_window = (100, 50)
+        attempts = {"n": 0}
+
+        def fake_click_first(names, sleep_after=0.05):
+            if "base-lilian-hall-1.png" not in names:
+                return False
+            attempts["n"] += 1
+            return attempts["n"] >= 2  # 第一次失败，find_click_base 后再试成功
+
+        with mock.patch.object(bot, "zhentu_in_lobby", create=True, return_value=False), \
+             mock.patch.object(bot, "find_zhentu_challenge_anchor", create=True, return_value=None), \
+             mock.patch.object(bot, "find_zhentu_title", create=True, return_value=None), \
+             mock.patch.object(bot, "find_template", create=True, return_value=None), \
+             mock.patch.object(bot, "click_first_template", create=True, side_effect=fake_click_first), \
+             mock.patch.object(bot, "find_click_base", create=True) as base_fb, \
+             mock.patch.object(bot, "find_click_experience", create=True) as exp, \
+             mock.patch("time.sleep"):
+            self.assertTrue(bot.zhentu_navigate_to_lobby())
+        base_fb.assert_called_once()
+        self.assertEqual(attempts["n"], 2)
+        exp.assert_not_called()
 
     def test_startup_waits_for_render_before_loop(self):
         """窗口 resize 后首帧未稳定，主循环前必须清缓存并等待渲染。"""

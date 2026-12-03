@@ -3187,11 +3187,16 @@ class GameBot:
         if base_label:
             print(f"[{tag}] 识别到基地主页，准备进入历练大厅")
         else:
-            # 不在基地主页：先用底部「基地」TAB 回基地（TAB 在 y>900 才算数）
-            tab = self.find_template("zhentu-tab.png", 0.85)
-            if tab and tab[1] - self.game_window[1] > 880:
-                self.click_first_template(["base.png", "base-2.png"])
-                time.sleep(0.6)
+            # 不在基地主页：直接点底部「基地」TAB。
+            # 旧逻辑要求先命中 zhentu-tab 且 y>880 才点 base；主线卡关页底部是
+            # 「战斗」TAB，zhentu-tab 常不命中 → 根本不点基地 → 进厅死循环。
+            # 用 base 模板自身的底部位置约束防假命中（与旧 tab 门控同阈值）。
+            for name in ("base.png", "base-2.png"):
+                pos = self.find_template(name)
+                if pos and pos[1] - self.game_window[1] > 880:
+                    self.click(*pos)
+                    time.sleep(0.6)
+                    break
 
         # 基地主页专用「历练大厅」建筑标签（双模板覆盖不同渲染状态）
         if self.click_first_template(["base-lilian-hall-1.png", "base-lilian-hall-2.png"]):
@@ -3199,8 +3204,14 @@ class GameBot:
             print(f"[{tag}] 已从基地主页进入历练大厅")
             return True
 
-        # 兜底：旧导航（部分页面 experience.png 仍可命中）
+        # 兜底：再点一次基地，同轮立刻重试建筑标签（旧链路只走 experience.png，
+        # 在基地主页匹配约 0.32，且点到基地后不重试建筑 → 仍判失败）。
         self.find_click_base()
+        time.sleep(0.6)
+        if self.click_first_template(["base-lilian-hall-1.png", "base-lilian-hall-2.png"]):
+            time.sleep(0.8)
+            print(f"[{tag}] 已从基地主页进入历练大厅")
+            return True
         self.find_click_experience()
         time.sleep(0.5)
         # 关键：用「是否在大厅页」判定，而不是「征途卡片锚点是否可见」。
@@ -4071,8 +4082,8 @@ class GameBot:
 
         副本标题（生化实验室 / 暗黑修道院 / 法老王墓穴…）只用于日志，
         判据永远是所有副本共有的队伍标签 + 底部按钮，新增副本无需改代码。
-        返回 True 表示房间内已处理完（主循环 continue）；
-        False 表示不在房间，主循环继续走「点击继续 / 战斗」流程。
+        返回 True 表示本轮已处理（房间内等待 / 导航重试等，主循环 continue）；
+        False 表示不在房间且入口已点过挑战，主循环可继续走通用流程。
         """
         # 战斗页与房间共用「远征一队/二队」HUD，必须先识别战斗页，
         # 否则模板兜底会把准备页/强化弹窗当成房间，点到 BOSS 后空滑。
@@ -4157,9 +4168,13 @@ class GameBot:
             self._log_throttled(
                 "expedition.mainline", "[远征] 误入主线卡关页，回基地重进历练大厅"
             )
+            # 日志曾名不副实：这里必须先点基地 TAB，再交给统一进厅导航。
+            self.find_click_base()
+            time.sleep(0.6)
         if not self.zhentu_navigate_to_lobby(tag="远征"):
             self._log_throttled("expedition.nav", "[远征] 未能进入历练大厅，等待重试")
-            return False
+            # True：本轮已处理（尝试回厅），避免主循环再 find_click_continue 乱点。
+            return True
         # 大厅顶部是环球「挑战」；远征挑战模板易误命中该按钮。
         # 旧链路固定先 swipe_up(200) 再点；改成「先点后滑」后会反复进环球、看不到滑动。
         # 这里恢复先上滑再点；若仍误进环球则退出并继续上滑找远征卡片。

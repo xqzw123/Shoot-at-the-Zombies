@@ -274,9 +274,34 @@ class TestExpeditionOcrRegressions(unittest.TestCase):
              mock.patch.object(bot, "zhentu_navigate_to_lobby", return_value=False), \
              mock.patch.object(bot, "find_click_expedition_challenge") as challenge, \
              mock.patch.object(bot, "swipe_up") as swipe:
-            self.assertFalse(bot.run_expedition_step(2))
+            # 导航失败返回 True：本轮已处理，主循环 continue，不盲滑也不乱点继续
+            self.assertTrue(bot.run_expedition_step(2))
         challenge.assert_not_called()
         swipe.assert_not_called()
+
+    def test_mainline_misentry_clicks_base_before_nav(self):
+        """误入主线卡关页时必须先点基地，不能只打日志。"""
+        bot = _bot()
+        bot.running = True
+        h = 1010
+        texts = [
+            ("普通", 200, int(0.25 * h), 0.9),
+            ("开始游戏", 270, int(0.75 * h), 0.9),
+        ]
+        with mock.patch.object(bot, "_get_ocr_engine", return_value=object()), \
+             mock.patch.object(bot, "_ocr_text_boxes", return_value=texts), \
+             mock.patch.object(bot, "expedition_battle_info", return_value=None), \
+             mock.patch.object(bot, "expedition_page_info", return_value=None), \
+             mock.patch.object(bot, "find_template", return_value=None), \
+             mock.patch.object(bot, "find_in_huanqiu_team", return_value=False), \
+             mock.patch.object(bot, "find_click_base") as base, \
+             mock.patch.object(bot, "zhentu_navigate_to_lobby", return_value=True) as nav, \
+             mock.patch.object(bot, "find_click_expedition_challenge", return_value=False), \
+             mock.patch.object(bot, "swipe_up"), \
+             mock.patch("time.sleep"):
+            bot.run_expedition_step(2)
+        base.assert_called_once()
+        nav.assert_called_once_with(tag="远征")
 
 
 if __name__ == "__main__":
