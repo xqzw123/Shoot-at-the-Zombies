@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import os
+import sys
 import unittest
+from unittest import mock
 
 from licensing import rsa_sign, fingerprint, state_store, license_core, keygen, clock
 from tests.support import LicensingTestCase, FIXED_FP, OTHER_FP, BASE_TIME, PUBLIC
+from tests.test_review_regressions import FakeWinReg
 
 
 class TestValidate(LicensingTestCase):
@@ -269,6 +272,73 @@ class TestRevocation(LicensingTestCase):
         tampered = "%s.%s.%s" % (head, body, bad_sig)
         self.assertFalse(license_core.apply_revocation(tampered)[0])
         self.assertTrue(license_core.validate(token)[0])
+
+
+class TestInstallTrial(LicensingTestCase):
+    def test_check_license_starts_trial_when_unactivated(self):
+        ok, reason = license_core.check_license(strict_time=True)
+        self.assertTrue(ok, reason)
+        state = state_store.load_state()
+        self.assertTrue(state.get("is_trial"))
+        self.assertEqual(state["order"], "TRIAL")
+        self.assertEqual(state["token"], "")
+        self.assertEqual(state["trial_duration_seconds"], 2 * 86400)
+        self.assertIn("试用中", license_core.expiry_text())
+
+    def test_trial_expires_after_two_days(self):
+        self.assertTrue(license_core.check_license(strict_time=True)[0])
+        self.advance(2 * 86400 + 1)
+        ok, reason = license_core.check_license(strict_time=True)
+        self.assertFalse(ok)
+        self.assertIn("到期", reason)
+
+    def test_trial_survives_file_wipe_via_registry(self):
+        fake = FakeWinReg()
+        with mock.patch.dict(sys.modules, {"winreg": fake}):
+            state_store.set_registry_enabled(True)
+            self.assertTrue(license_core.check_license(strict_time=True)[0])
+            started = state_store.load_state()["activated_at"]
+            os.remove(state_store.state_path())
+            ok, reason = license_core.check_license(strict_time=True)
+            self.assertTrue(ok, reason)
+            state = state_store.load_state()
+            self.assertTrue(state.get("is_trial"))
+            self.assertEqual(state["activated_at"], started)
+
+    def test_activate_timed_stacks_remaining_trial(self):
+        self.assertTrue(license_core.check_license(strict_time=True)[0])
+        self.advance(1 * 86400)  # 试用还剩 1 天
+        token = self.issue(typ="timed", days=7)
+        ok, _, reason = self.activate(token)
+        self.assertTrue(ok, reason)
+        state = state_store.load_state()
+        self.assertFalse(state.get("is_trial"))
+        self.assertEqual(state["bonus_seconds"], 1 * 86400)
+        self.advance(8 * 86400 - 1)
+        self.assertTrue(license_core.check_license(strict_time=True)[0])
+        self.advance(2)
+        self.assertFalse(license_core.check_license(strict_time=True)[0])
+
+    def test_activate_after_trial_expiry_has_no_bonus(self):
+        self.assertTrue(license_core.check_license(strict_time=True)[0])
+        self.advance(2 * 86400 + 1)
+        token = self.issue(typ="timed", days=7)
+        ok, _, reason = self.activate(token)
+        self.assertTrue(ok, reason)
+        state = state_store.load_state()
+        self.assertEqual(state.get("bonus_seconds", 0), 0)
+        self.assertFalse(state.get("is_trial"))
+
+    def test_activate_perpetual_during_trial_no_bonus(self):
+        self.assertTrue(license_core.check_license(strict_time=True)[0])
+        self.advance(12 * 3600)
+        token = self.issue(typ="perpetual", days=0)
+        ok, _, reason = self.activate(token)
+        self.assertTrue(ok, reason)
+        state = state_store.load_state()
+        self.assertEqual(state.get("bonus_seconds", 0), 0)
+        self.assertFalse(state.get("is_trial"))
+        self.assertEqual(license_core.expiry_text(), "永久授权")
 
 
 class TestClock(LicensingTestCase):

@@ -40,7 +40,8 @@ _OLD_REG_PATH = r"Software\ShootAtZombies\License"
 REG_VALUE = "mirror"
 _MAX_INT = 2 ** 63 - 1
 _INT_STATE_FIELDS = ("max_seq", "activated_at", "last_seen",
-                     "used_seconds", "bonus_seconds", "revoked_at", "high_water")
+                     "used_seconds", "bonus_seconds", "revoked_at", "high_water",
+                     "trial_duration_seconds")
 
 _IO_LOCK = threading.RLock()
 _TMP_CLEANED = False
@@ -180,6 +181,7 @@ def _valid(state: dict | None) -> dict | None:
                             if isinstance(state.get("challenge"), str) else "")
     cleaned["revoked"] = bool(state.get("revoked"))
     cleaned["order"] = order
+    cleaned["is_trial"] = bool(state.get("is_trial"))
     return cleaned
 
 
@@ -212,6 +214,9 @@ def merge_states(states: list[dict | None]) -> dict | None:
     merged["token"] = best.get("token") or merged.get("token", "")
     merged["order"] = best.get("order") or merged.get("order", "")
     merged["bonus_seconds"] = as_int(best.get("bonus_seconds", 0))
+    merged["is_trial"] = bool(best.get("is_trial")) and not (merged.get("token") or "")
+    merged["trial_duration_seconds"] = as_int(
+        best.get("trial_duration_seconds", merged.get("trial_duration_seconds", 0)))
     return merged
 
 

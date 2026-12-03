@@ -29,6 +29,8 @@ APP_NAME = "ShootAtZombies"
 VALID_TYPES = ("perpetual", "timed")
 USAGE_SKEW_TOLERANCE = 3600      # 累计运行时长相对日历时长的允许偏差
 MIN_IAT_SKEW = 3600              # 作者端/客户端都用 NTP，容差收敛为 1 小时
+TRIAL_ORDER = "TRIAL"
+TRIAL_DURATION_SECONDS = 2 * 86400
 _MAX_INT = 2 ** 63 - 1
 
 _PUBLIC_KEY_OVERRIDE = None
@@ -158,6 +160,63 @@ def _bonus_seconds(state: dict | None) -> int:
     return max(0, state_store.as_int(state.get("bonus_seconds", 0)))
 
 
+def _is_trial_state(state: dict | None) -> bool:
+    if not state or state.get("revoked"):
+        return False
+    if state.get("is_trial"):
+        return True
+    return (state.get("order") == TRIAL_ORDER and not (state.get("token") or ""))
+
+
+def _trial_duration(state: dict | None) -> int:
+    if not state:
+        return TRIAL_DURATION_SECONDS
+    stored = state_store.as_int(state.get("trial_duration_seconds", 0))
+    return stored if stored > 0 else TRIAL_DURATION_SECONDS
+
+
+def _new_trial_state(now: int) -> dict:
+    return {
+        "v": 1,
+        "order": TRIAL_ORDER,
+        "max_seq": 0,
+        "activated_at": now,
+        "last_seen": now,
+        "high_water": now,
+        "used_seconds": 0,
+        "bonus_seconds": 0,
+        "revoked": False,
+        "revoked_at": 0,
+        "challenge": "",
+        "token": "",
+        "is_trial": True,
+        "trial_duration_seconds": TRIAL_DURATION_SECONDS,
+    }
+
+
+def _validate_trial(state: dict, now: int) -> tuple[bool, str]:
+    """试用态校验：对齐 timed 的日历 + 运行时长 + high_water。"""
+    activated_at = state_store.as_int(state.get("activated_at", 0))
+    if activated_at <= 0:
+        return False, "试用状态损坏"
+    duration = _trial_duration(state)
+    effective_now = max(now, _high_water(state))
+    if state_store.as_int(state.get("last_seen", 0)) - effective_now > clock.CLOCK_SKEW_TOLERANCE:
+        return False, "系统时间异常回拨，请校准时间或联网后重试"
+    if effective_now > activated_at + duration:
+        return False, "试用已到期"
+    used = state_store.as_int(state.get("used_seconds", 0))
+    if used >= duration:
+        return False, "试用已到期（累计运行时长）"
+    calendar_elapsed = max(0, effective_now - activated_at)
+    if used > calendar_elapsed + USAGE_SKEW_TOLERANCE:
+        return False, "系统时间异常回拨，请校准时间后重试"
+    high_water = _high_water(state)
+    if high_water > 0 and now < high_water - clock.CLOCK_SKEW_TOLERANCE:
+        return False, "系统时间异常回拨，请校准时间或联网后重试"
+    return True, "OK"
+
+
 def _effective_duration(payload: dict, state: dict | None) -> int:
     """限时授权有效时长 = 当前码 duration + 叠加上的剩余 bonus。"""
     base = int(payload.get("duration_seconds") or 0)
@@ -165,9 +224,19 @@ def _effective_duration(payload: dict, state: dict | None) -> int:
 
 
 def _remaining_seconds(state: dict, now: int) -> int:
-    """当前仍有效许可的剩余秒数；耗尽/非限时/无效则 0。"""
+    """当前仍有效许可/试用的剩余秒数；耗尽/非限时/无效则 0。"""
     if not state or state.get("revoked"):
         return 0
+    activated_at = state_store.as_int(state.get("activated_at", 0))
+    if activated_at <= 0:
+        return 0
+    effective_now = max(now, _high_water(state))
+    used = state_store.as_int(state.get("used_seconds", 0))
+    if _is_trial_state(state):
+        duration = _trial_duration(state)
+        calendar_left = activated_at + duration - effective_now
+        usage_left = duration - used
+        return max(0, min(calendar_left, usage_left))
     raw = state.get("token") or ""
     try:
         ok, payload, _ = rsa_sign.verify_token(raw, public_key())
@@ -175,12 +244,9 @@ def _remaining_seconds(state: dict, now: int) -> int:
         return 0
     if not ok or not isinstance(payload, dict) or payload.get("type") != "timed":
         return 0
-    activated_at = state_store.as_int(state.get("activated_at", 0))
     duration = _effective_duration(payload, state)
-    if activated_at <= 0 or duration <= 0:
+    if duration <= 0:
         return 0
-    effective_now = max(now, _high_water(state))
-    used = state_store.as_int(state.get("used_seconds", 0))
     calendar_left = activated_at + duration - effective_now
     usage_left = duration - used
     return max(0, min(calendar_left, usage_left))
@@ -280,6 +346,8 @@ def _new_state(payload: dict, token: str, now: int, bonus_seconds: int = 0) -> d
         "revoked_at": 0,
         "challenge": "",
         "token": token,
+        "is_trial": False,
+        "trial_duration_seconds": 0,
     }
 
 
@@ -353,8 +421,11 @@ def activate(token: str, now: int | None = None) -> tuple[bool, dict | None, str
             new_state["revoked"] = False
             new_state["revoked_at"] = 0
             new_state["challenge"] = ""
+            new_state["is_trial"] = False
+            new_state["trial_duration_seconds"] = 0
         new_state["order"] = payload["order"]
         new_state["token"] = token
+        new_state["is_trial"] = False
         new_state["last_seen"] = max(
             state_store.as_int(state.get("last_seen", 0)), now)
         new_state["high_water"] = max(_high_water(state), now)
@@ -454,20 +525,31 @@ def scan_revocations() -> int:
 def check_license(strict_time: bool = False) -> tuple[bool, str]:
     """启动时校验（不弹界面），并刷新 last_seen / high_water。
 
-    ``strict_time=True`` 供 launcher 启动入口使用：``timed`` 许可必须本轮
+    ``strict_time=True`` 供 launcher 启动入口使用：``timed`` / 试用必须本轮
     拿到「NTP 共识 + 本地时钟方向一致」的可信时间，否则拒绝启动。看门狗
     每 10 分钟的复查传 False，靠单调 high_water 保证期间回拨也解不开到期。
 
     高水位只在交叉校验通过时写：NTP 全断且本地时钟被调快 40 天时，
     绝不能把污染值持久化，否则诚实 NTP 恢复后客户会被永久锁死。
+
+    无授权状态时自动开启 2 天本地试用（写入双副本）；试用尽后再弹激活窗。
     """
     scan_revocations()
     outcome = {"result": (False, "尚未激活")}
 
     def _check(state):
-        if not state or not state.get("token"):
-            outcome["result"] = (False, "尚未激活")
-            return None
+        if not state:
+            if not clock.activation_time_is_trusted():
+                outcome["result"] = (
+                    False,
+                    "首次试用需要可信网络时间与本地时间一致，请校准时钟后重试。",
+                )
+                return None
+            now = clock.trusted_now()
+            trial = _new_trial_state(now)
+            outcome["result"] = (True, "试用已开启")
+            return trial
+
         last_seen = state_store.as_int(state.get("last_seen", 0))
         high_water = _high_water(state)
         # 时间锚给 NTP 做「不得倒退」的判据，绝不用于抬高 trusted_now()
@@ -477,8 +559,41 @@ def check_license(strict_time: bool = False) -> tuple[bool, str]:
             return None
 
         cross_checked = clock.time_is_cross_checked()
-        ok, payload, reason = validate(state["token"], state=state)
         working = dict(state)
+
+        if _is_trial_state(state):
+            now = clock.trusted_now()
+            ok, reason = _validate_trial(state, now)
+            if not ok and "回拨" in reason and cross_checked:
+                candidate = dict(working)
+                candidate["last_seen"] = min(last_seen, now)
+                candidate["high_water"] = max(high_water, now)
+                ok2, reason2 = _validate_trial(candidate, now)
+                if not ok2:
+                    outcome["result"] = (ok2, reason2)
+                    return None
+                working, ok, reason = candidate, ok2, reason2
+            if ok and strict_time and not cross_checked:
+                outcome["result"] = (
+                    False,
+                    "试用需要联网校时：请检查网络时间（NTP）并校准系统时间后重启",
+                )
+                return None
+            if ok and cross_checked:
+                now = clock.trusted_now()
+                working["last_seen"] = max(
+                    state_store.as_int(working.get("last_seen", 0)), now)
+                working["high_water"] = max(high_water, now)
+                outcome["result"] = (ok, reason)
+                return working
+            outcome["result"] = (ok, reason)
+            return None
+
+        if not state.get("token"):
+            outcome["result"] = (False, "尚未激活")
+            return None
+
+        ok, payload, reason = validate(state["token"], state=state)
 
         if not ok and "回拨" in reason and cross_checked:
             # 诚实 NTP 认为时间更早：修正被污染的高水位后重验，避免误伤。
@@ -520,6 +635,14 @@ def expiry_text() -> str:
         return "未授权"
     if state.get("revoked"):
         return "已作废"
+    if _is_trial_state(state):
+        activated = state_store.as_int(state.get("activated_at", 0))
+        duration = _trial_duration(state)
+        if activated <= 0 or duration <= 0:
+            return "试用无效"
+        deadline = time.strftime(
+            "%Y-%m-%d %H:%M", time.localtime(activated + duration))
+        return "试用中，到期 %s" % deadline
     token = state.get("token") or ""
     try:
         ok, payload, _ = rsa_sign.verify_token(token, public_key())
