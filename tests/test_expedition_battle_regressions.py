@@ -79,6 +79,8 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertIn("剩余", body)
         self.assertIn("首领血量", body)
         self.assertIn("怪物强化", body)
+        self.assertIn("生化强化", body)
+        self.assertIn("怪物已击败", body)
         self.assertIn("挑战中", body)
         self.assertIn("解锁", body)
         for stale in ("expedition-health-100.png", "expedition-team-2.png"):
@@ -204,6 +206,60 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertTrue(bot.run_expedition_battle_step(info))
         self.assertEqual(bot.clicks, [(739 + 272, 271 + 824)])
 
+    def test_bio_buff_with_timer_is_dialog_not_prep(self):
+        """「生化强化」+背景计时/血量不得落入 prep 盲点小怪。"""
+        bot = _bot()
+        texts = [
+            ("剩余挑战时间 21:42", 141, 81, 0.84),
+            ("首领血量 100%", 272, 105, 0.85),
+            ("生化强化", 200, 320, 0.9),
+            ("怪物已击败", 272, 850, 0.9),
+        ]
+        info = bot.expedition_battle_info(
+            np.zeros((1010, 542, 3), dtype=np.uint8), texts
+        )
+        self.assertIsNotNone(info)
+        self.assertEqual(info["phase"], "dialog")
+        self.assertIsNone(info.get("start"))
+        self.assertIsNotNone(info.get("dead"))
+
+    def test_dead_btn_alone_is_dialog(self):
+        """仅有「怪物已击败」也应判弹窗，不能当准备页。"""
+        bot = _bot()
+        texts = [
+            ("剩余挑战时间 21:42", 141, 81, 0.84),
+            ("首领血量 100%", 272, 105, 0.85),
+            ("怪物已击败", 272, 850, 0.9),
+        ]
+        info = bot.expedition_battle_info(
+            np.zeros((1010, 542, 3), dtype=np.uint8), texts
+        )
+        self.assertEqual(info["phase"], "dialog")
+        self.assertIsNotNone(info.get("dead"))
+
+    def test_dialog_without_start_closes_and_avoids_same_minion(self):
+        """已击败弹窗无「开始挑战」时应关 X，并改点另一侧。"""
+        bot = _bot()
+        bot._expedition_last_minion_x = 152
+        info = {
+            "phase": "dialog",
+            "start": None,
+            "buff": ("生化强化", 200, 320, 0.9),
+            "dead": ("怪物已击败", 272, 850, 0.9),
+        }
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(bot._expedition_avoid_minion_x, 152)
+        self.assertIn("expedition.dialog.dead", bot._branch_log_state)
+        self.assertTrue(bot.clicks, "应点右上角关闭")
+        bot.clicks.clear()
+        prep = {
+            "phase": "prep",
+            "minions": [("100%", 152, 633, 0.8), ("100%", 392, 633, 0.8)],
+            "boss": [("100%", 273, 457, 0.9)],
+        }
+        bot.run_expedition_battle_step(prep)
+        self.assertEqual(bot.clicks, [(739 + 392, 271 + 533)])
+
     def test_dialog_busy_closes_and_avoids_same_minion(self):
         bot = _bot()
         bot._expedition_last_minion_x = 152
@@ -236,14 +292,14 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         bot = _bot()
         battle = {"phase": "dialog", "start": None}
         with mock.patch.object(bot, "expedition_battle_info", return_value=battle), \
-             mock.patch.object(bot, "find_click_start_challenge") as start, \
+             mock.patch.object(bot, "_close_expedition_challenge_dialog", return_value=True) as close, \
              mock.patch.object(bot, "find_template", side_effect=AssertionError("弹窗内不得找房间模板")), \
              mock.patch.object(bot, "find_click_base") as base, \
              mock.patch.object(bot, "find_click_experience") as experience, \
              mock.patch.object(bot, "swipe_up") as swipe, \
              mock.patch.object(bot, "find_click_expedition_challenge") as challenge:
             self.assertTrue(bot.run_expedition_step(2))
-        start.assert_called_once()
+        close.assert_called_once()
         for call in (base, experience, swipe, challenge):
             call.assert_not_called()
 

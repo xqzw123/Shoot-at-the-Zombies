@@ -2370,7 +2370,7 @@ class GameBot:
           settlement — 「挑战成功」/「点击空白处继续」
           dialog_busy — 「关卡正在挑战中」（队友已进）
           dialog_locked — 「关卡尚未/尚末解锁」（首领未开）
-          dialog — 可点的「怪物强化」/「开始挑战」
+          dialog — 「怪物强化/生化强化」弹窗；可点「开始挑战」，或已击败仅关 X
           prep — 「剩余…时间」+「首领血量」；附带 minions/boss/defeated
         返回 {'img','phase',...} 或 None（不是战斗页）。
         """
@@ -2400,16 +2400,24 @@ class GameBot:
         locked = next(
             (t for t in texts if "关卡" in t[0] and "解锁" in t[0]), None
         )
-        buff = next((t for t in texts if "怪物强化" in t[0] or "怪物加强" in t[0]), None)
+        # 「生化强化」是强化弹窗子类型；「怪物已击败」是底部不可点态（无开始挑战）。
+        buff = next(
+            (
+                t for t in texts
+                if "怪物强化" in t[0] or "怪物加强" in t[0] or "生化强化" in t[0]
+            ),
+            None,
+        )
+        dead_btn = next((t for t in texts if "怪物已击败" in t[0]), None)
         start = next((t for t in texts if "开始挑战" in t[0]), None)
         timer = next(
             (t for t in texts if "剩余" in t[0] and "时间" in t[0]), None
         )
         top_hp = next((t for t in texts if "首领血量" in t[0]), None)
-        if not (busy or locked or buff or start or timer or top_hp):
+        if not (busy or locked or buff or dead_btn or start or timer or top_hp):
             return None
-        # 占用/未解锁条优先：弹窗背景仍有首领血量，「开始挑战」也可见但不能点。
-        if busy or locked or buff or (start and not top_hp):
+        # 占用/未解锁/强化弹窗优先：背景仍有首领血量时不能落入 prep 盲点小怪。
+        if busy or locked or buff or dead_btn or (start and not top_hp):
             if busy:
                 return {
                     "img": img, "phase": "dialog_busy",
@@ -2420,7 +2428,10 @@ class GameBot:
                     "img": img, "phase": "dialog_locked",
                     "start": start, "buff": buff, "banner": locked,
                 }
-            return {"img": img, "phase": "dialog", "start": start, "buff": buff}
+            return {
+                "img": img, "phase": "dialog",
+                "start": start, "buff": buff, "dead": dead_btn,
+            }
         if not timer or not top_hp:
             return None
         # BOSS 血条在上（客户区 y≈457），小怪在下（y≈633）；按位置区分，
@@ -2536,9 +2547,9 @@ class GameBot:
             return True
 
         if info.get("phase") == "dialog":
-            self._expedition_avoid_minion_x = None
             btn = info.get("start")
             if btn:
+                self._expedition_avoid_minion_x = None
                 pos = self._client_xy(btn[1], btn[2])
                 if pos:
                     self.click(*pos)
@@ -2548,8 +2559,17 @@ class GameBot:
                     )
                     time.sleep(0.2)
                     return True
-            # OCR 漏读按钮文字时用旧模板兜底，但仍留在弹窗状态处理，不去导航。
-            self.find_click_start_challenge()
+                # OCR 有文字但坐标异常时再试模板
+                self.find_click_start_challenge()
+                return True
+            # 已击败 / 无「开始挑战」：点 X 关掉，避免再点同一只小怪。
+            if self._expedition_last_minion_x is not None:
+                self._expedition_avoid_minion_x = self._expedition_last_minion_x
+            self._close_expedition_challenge_dialog()
+            self._log_throttled(
+                "expedition.dialog.dead",
+                "[远征] 怪物已击败/无开始挑战，关闭弹窗并改点另一小怪",
+            )
             return True
 
         minions = self._merge_expedition_minion_targets(
