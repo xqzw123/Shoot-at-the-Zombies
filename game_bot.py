@@ -267,6 +267,7 @@ class GameBot:
         friend_name="",
         mutual_start_role="invite",
         zhentu_allowed_gs=None,
+        mainline_auto_next=False,
     ):
         self.running = True
         # 单步调试模式：主循环每轮开头阻塞在 step_event，由 GUI 点"下一步"放行一轮。
@@ -317,6 +318,14 @@ class GameBot:
         self._mutual_accept_fail_ts = 0.0
         self._mutual_logged = False
         self.quick_exit = quick_exit
+        # 主线「通关后自动下一关」：成功结算 → 点返回 → 进下一关；
+        # 失败结算 → 重打当前关。仅在 mode=1 生效，默认关闭。
+        self.mainline_auto_next = bool(mainline_auto_next)
+        # 成功结算后等待进入下一关的状态：结算层关闭 → 等卡关页 → 点右箭头。
+        self.mainline_pending_advance = False
+        self.mainline_advance_clicked = False
+        self.mainline_advance_since = 0.0
+        self.mainline_advance_title = None
         self.on_battle_count_changed = None
         self.expedition_in_team_max_time = time.time() + wait_time
         self.wait_time = wait_time
@@ -2153,6 +2162,29 @@ class GameBot:
         """判断能否点击返回主界面"""
         return_button = self.find_template("return.png")
         if return_button:
+            # 主线自动下一关：必须与 return.png 命中帧同帧判定结算页。
+            # 根因（2026-12-05 实测）：外层/内层的 _mainline_try_settlement()
+            # 用 force_new 另截一帧，而它与本函数之间隔着 find_click_skill()
+            # ——后者用 force_new=True 刷帧且 OCR 耗时数百 ms 到数秒。结算页
+            # 在这期间弹出时，拦截看到的帧 A 是战斗画面（判据全不命中），本函数
+            # 拿到的帧 B 已是结算页 → 拦截漏判、成功意图丢失。
+            # 诊断日志已证实：通用返回命中时 OCR 关键词齐全，拦截却未触发。
+            # 这里用缓存帧（TTL 0.1s 内与 find_template 同一帧）判定，两侧严格同帧。
+            # 只用 OCR 判据，不做 return.png 模板兜底——本函数已被 return.png
+            # 命中触发，若再兜底会把任何含"返回"按钮的页面误当结算页。
+            if self.mode == 1 and getattr(self, "mainline_auto_next", False):
+                img = self.take_screenshot()
+                settle = self.mainline_settlement_info(img=img)
+                if settle:
+                    self.run_mainline_settlement_step(settle)
+                    return
+            # 诊断：主线自动下一关开启时，若结算拦截漏判导致通用返回先命中，
+            # 打印当时 OCR 读到的结算关键词，便于定位是判据问题还是时序问题。
+            if self.mode == 1 and getattr(self, "mainline_auto_next", False):
+                texts = self._ocr_text_boxes(self.take_screenshot(), min_score=0.4)
+                keys = ["奖励总览", "伤害统计", "再来一次", "恭喜获得", "已获得奖励", "完美通关", "挑战失败"]
+                hits = [(t[0], int(t[2])) for t in texts if any(k in t[0] for k in keys)]
+                print(f"[主线诊断] 通用返回命中，结算关键词={hits}")
             self.current_battle_time = 0
             if self.mode not in [2, 3]:
                 self.battle_count_add()
@@ -2253,6 +2285,150 @@ class GameBot:
                 time.sleep(0.2)
         return True
 
+    def mainline_settlement_info(self, img=None, texts=None):
+        """识别主线结算页，返回 {'img','kind','anchor','texts'} 或 None。
+
+        判据分层（用户实测 12-04）：
+          - 结算页共有特征：底部「奖励总览」/「伤害统计」(y≈0.75h)，
+            游戏内通知只盖顶部，遮不到这里。
+          - 失败页独有：底部「再来一次」(y≈0.85h)。
+          - 中部「恭喜获得」(成功) /「已获得奖励」(失败) 作补充——会被通知
+            遮盖，不能单独依赖，只能作为额外的成功/失败信号。
+
+        「完美通关」/「挑战失败」一概不用：用户实测这两个标题会被通知遮盖。
+        """
+        if img is None:
+            img = self.take_screenshot(force_new=True)
+        if img is None:
+            return None
+        if texts is None:
+            texts = self._ocr_text_boxes(img, min_score=0.5)
+        h, _ = img.shape[:2]
+        bottom = 0.6 * h
+        # 结算页共有锚点：底部「奖励总览」/「伤害统计」
+        settle = next(
+            (t for t in texts
+             if ("奖励总览" in t[0] or "伤害统计" in t[0]) and t[2] > bottom),
+            None,
+        )
+        # 失败页独有：底部「再来一次」
+        retry = next(
+            (t for t in texts if "再来一次" in t[0] and t[2] > bottom), None
+        )
+        # 中部补充信号（会被通知遮盖，只作辅助）
+        success_mid = next(
+            (t for t in texts
+             if "恭喜获得" in t[0] and 0.12 * h < t[2] < 0.40 * h), None
+        )
+        fail_mid = next(
+            (t for t in texts
+             if "已获得奖励" in t[0] and 0.12 * h < t[2] < 0.40 * h), None
+        )
+        if not settle and not success_mid and not fail_mid:
+            return None
+        # 失败：有「再来一次」或中部「已获得奖励」；否则算成功
+        is_fail = bool(retry or (fail_mid and not success_mid))
+        anchor = retry or fail_mid or success_mid or settle
+        return {
+            "img": img,
+            "texts": texts,
+            "kind": "fail" if is_fail else "success",
+            "anchor": anchor,
+        }
+
+    def _mainline_click_settle_button(self, info, keywords):
+        """在结算页同帧里找按钮文字并点击；未点中返回 False。"""
+        for text, cx, cy, _ in info.get("texts") or []:
+            if any(k in text for k in keywords):
+                pos = self._client_xy(cx, cy)
+                if pos:
+                    self.click(*pos)
+                    time.sleep(0.3)
+                    return True
+        return False
+
+    def _mainline_try_settlement(self):
+        """主线自动下一关：先于通用 find_click_return() 拦截结算页。
+
+        返回 True 表示本轮已处理结算，主循环必须 continue——否则通用返回
+        会把结算页点掉，成功/失败意图丢失，下一关就跳不过去。
+        """
+        if self.mode != 1 or not getattr(self, "mainline_auto_next", False):
+            return False
+        settle = self.mainline_settlement_info()
+        if not settle:
+            # OCR 判据依赖文字，游戏通知遮挡是随机的：上次遮中部，这次可能
+            # 连底部「奖励总览」也遮住 → 整段识别失效，结算页被通用
+            # find_click_return() 点掉，又开当前关。用 return.png 模板兜底：
+            # 实测结算页 0.92、卡关页 0.34，不受通知遮挡影响。
+            # 成功/失败再按同帧 OCR 的「再来一次」判断；读不到就当成功
+            # （失败页有该按钮，误判只会导致多打一次当前关，不会跳错关）。
+            img = self.take_screenshot(force_new=True)
+            if img is None or not self.find_template("return.png", 0.88):
+                return False
+            texts = self._ocr_text_boxes(img, min_score=0.5)
+            is_fail = (
+                any("再来一次" in t[0] for t in texts)
+                or self.find_template("mainline-retry.png", 0.85) is not None
+            )
+            settle = {
+                "img": img,
+                "texts": texts,
+                "kind": "fail" if is_fail else "success",
+                "anchor": None,
+            }
+            self._log_throttled(
+                "mainline.settle.template_fallback",
+                "[主线] 结算页 OCR 未读到，用返回按钮模板兜底识别",
+            )
+        return self.run_mainline_settlement_step(settle)
+
+    def _mainline_level_title(self, img=None):
+        """读卡关页顶部关卡号标题（如「101.物流大厅」），用于确认右箭头是否换关。"""
+        texts = self._ocr_text_boxes(img, min_score=0.55)
+        h = (img.shape[0] if img is not None else 1010)
+        import re as _re
+        for text, cx, cy, _ in texts:
+            if cy >= 0.25 * h:
+                continue
+            # 关卡标题形如「101.物流大厅」：数字点号后必须跟中文。
+            # 不加中文约束会把顶部金币「321.23万」误当关卡号。
+            if _re.match(r"^\d{2,4}\.[\u4e00-\u9fff]", text):
+                return text
+        return None
+
+    def run_mainline_settlement_step(self, info):
+        """结算页一步：成功→点返回并标记待进下一关；失败→重打当前关。
+
+        返回 True 表示已处理，主循环必须 continue，不能让通用
+        find_click_return() 再点一次返回（会丢掉"成功"意图）。
+        """
+        kind = info["kind"]
+        if kind == "success":
+            # 成功页底部「返回」；OCR 未读到时退回模板，保证一定能离页。
+            if not self._mainline_click_settle_button(info, ["返回"]):
+                self.click_template("return.png")
+            self.mainline_pending_advance = True
+            self.mainline_advance_clicked = False
+            self.mainline_advance_since = time.time()
+            self._log_throttled(
+                "mainline.settle.success",
+                "[主线] 挑战成功，返回后自动进入下一关",
+            )
+        else:
+            # 失败页有「再来一次」；点它直接重开当前关，无需回卡关页。
+            if not self._mainline_click_settle_button(info, ["再来一次"]):
+                self.click_template("return.png")
+            self.mainline_pending_advance = False
+            self.mainline_advance_clicked = False
+            self._log_throttled(
+                "mainline.settle.fail",
+                "[主线] 挑战失败，重打当前关卡",
+            )
+        self.battle_count_add()
+        time.sleep(0.4)
+        return True
+
     def run_mainline_step(self):
         """主线一步：不在卡关页才点底部战斗 TAB；在卡关页按文字锚点选普通 + 开始游戏。
 
@@ -2260,6 +2436,77 @@ class GameBot:
         这样即使 OCR 暂未读到文字，也不会每轮重复点「战斗」TAB。
         """
         info = self.mainline_page_info()
+
+        # 自动下一关：成功结算点完返回后，这里接管卡关页的推进。
+        # 用「关卡标题变化」确认真的换了关，不能只看点过右箭头——否则点击
+        # 未生效时会停在新页面空转。锁页（用户截图：中间灰锁、无开始游戏）
+        # 点左箭头退回当前关并清 pending，避免每轮反复右箭头空转。
+        if getattr(self, "mainline_auto_next", False) and getattr(
+            self, "mainline_pending_advance", False
+        ):
+            lock = self.find_template("mainline-level-lock.png", 0.9)
+            if lock:
+                self.click_template("mainline-prev-arrow.png", sleep_after=0.4)
+                self.mainline_pending_advance = False
+                self.mainline_advance_clicked = False
+                self._log_throttled(
+                    "mainline.advance.locked",
+                    "[主线] 下一关未解锁，退回当前关卡继续挑战",
+                )
+                return True
+            if info is None:
+                # 返回后卡关页尚未渲染，等下一轮；超时兜底清状态防卡死。
+                if time.time() - self.mainline_advance_since > 15:
+                    self.mainline_pending_advance = False
+                    self.mainline_advance_clicked = False
+                    self._log_throttled(
+                        "mainline.advance.timeout", "[主线] 等待下一关超时，保持当前关"
+                    )
+                return True
+            title = self._mainline_level_title(info["img"])
+            if not self.mainline_advance_clicked:
+                self.mainline_advance_title = title
+                if self.click_template("mainline-next-arrow.png", sleep_after=0.5):
+                    self.mainline_advance_clicked = True
+                    self.mainline_advance_since = time.time()
+                    self.mainline_difficulty_ready = False
+                    self._log_throttled(
+                        "mainline.advance.next",
+                        f"[主线] 点击右箭头进入下一关（原关卡 {title}）",
+                    )
+                return True
+            # 原关卡标题没读到（顶部被游戏通知遮住，实战常见）时，标题变化
+            # 判据不可用；用短等待后放行，避免白等 8 秒超时才继续。
+            if not self.mainline_advance_title:
+                if time.time() - self.mainline_advance_since > 1.5:
+                    self.mainline_pending_advance = False
+                    self.mainline_advance_clicked = False
+                    self.mainline_difficulty_ready = False
+                    self._log_throttled(
+                        "mainline.advance.fast",
+                        "[主线] 已进入下一关（原标题未识别），开始挑战",
+                    )
+                return True
+            # 已点右箭头：标题变了才算换关成功，清状态继续走开始游戏；
+            # 标题未变且超时则视为点击无效，保持当前关。
+            if title and title != self.mainline_advance_title:
+                self.mainline_pending_advance = False
+                self.mainline_advance_clicked = False
+                self.mainline_difficulty_ready = False
+                self._log_throttled(
+                    "mainline.advance.ok",
+                    f"[主线] 已进入下一关「{title}」，开始挑战",
+                )
+            elif time.time() - self.mainline_advance_since > 8:
+                self.mainline_pending_advance = False
+                self.mainline_advance_clicked = False
+                self._log_throttled(
+                    "mainline.advance.stuck", "[主线] 右箭头未换关，保持当前关卡"
+                )
+                return True
+            else:
+                return True
+
         if info is None:
             self.mainline_difficulty_ready = False
             if self._get_ocr_engine() is None:
@@ -4489,6 +4736,11 @@ class GameBot:
             if self.mutual_mode and self.find_click_last_team_cancel():
                 continue
 
+            # 主线自动下一关：必须先于通用返回/领取拦截结算页，否则意图丢失。
+            # receive.png 在结算页「返回」按钮上误匹配 0.753，也会先点掉返回。
+            if self._mainline_try_settlement():
+                continue
+
             # 点击领取
             self.find_click_receive()
 
@@ -4517,6 +4769,13 @@ class GameBot:
 
                 # 元素试炼：结算页背景是战斗画面，会被find_battling()误判为战斗中。
                 # 每轮先检测结算页"下一关"按钮，点到就跳出内层循环，标记本轮完成。
+                # 主线自动下一关：必须在 find_battling() 之前拦截结算页。
+                # 之前放在 find_battling() 之后，结算页背景一旦被判为"不战斗中"
+                # 就直接 break，根本走不到拦截，导致结算页落到外层被通用
+                # find_click_return() 点掉，成功意图丢失（又重开当前关）。
+                if self._mainline_try_settlement():
+                    break
+
                 battling = self.find_battling()
                 if not battling:
                     break
@@ -4962,6 +5221,9 @@ class GameBotGUI:
                     # 加载秒退模式
                     quick_exit = config.get("quick_exit", False)
                     self.quick_exit_var.set(quick_exit)
+                    self.mainline_auto_next_var.set(
+                        config.get("mainline_auto_next", False)
+                    )
                     # 征途 G1–G4 勾选（缺省全开，与旧「任意征途副本都进」一致）
                     saved_gs = config.get("zhentu_allowed_gs")
                     if isinstance(saved_gs, list) and saved_gs:
@@ -5034,6 +5296,7 @@ class GameBotGUI:
                 "friend_invite_enabled": self.friend_invite_var.get(),
                 "friend_name": self.friend_name_var.get().strip(),
                 "quick_exit": self.quick_exit_var.get(),
+                "mainline_auto_next": self.mainline_auto_next_var.get(),
                 "background_mode": self.background_mode_var.get(),
                 "match_log_enabled": self.match_log_var.get(),
                 "max_battle_count": self.max_battle_count_var.get(),
@@ -5168,6 +5431,13 @@ class GameBotGUI:
             self.root, text="开启秒退", variable=self.quick_exit_var
         )
         self.quick_exit_check.grid(row=3, column=1, padx=10, pady=5, sticky=tk.W)
+
+        # 通关后自动下一关（仅主线显示）：成功进下一关，失败重打当前关
+        self.mainline_auto_next_label = ttk.Label(self.root, text="自动下一关:")
+        self.mainline_auto_next_var = tk.BooleanVar(value=False)
+        self.mainline_auto_next_check = ttk.Checkbutton(
+            self.root, text="通关后进下一关", variable=self.mainline_auto_next_var
+        )
 
         # 运行选项（后台模式 + 诊断日志），放在同一格纵向堆叠，不占用动态显隐的行
         run_opts = ttk.Frame(self.root)
@@ -5476,9 +5746,13 @@ class GameBotGUI:
         if mode == "主线":
             self.quick_exit_label.grid(row=3, column=0, padx=10, pady=5, sticky=tk.W)
             self.quick_exit_check.grid(row=3, column=1, padx=10, pady=5, sticky=tk.W)
+            self.mainline_auto_next_label.grid(row=2, column=0, padx=10, pady=5, sticky=tk.W)
+            self.mainline_auto_next_check.grid(row=2, column=1, padx=10, pady=5, sticky=tk.W)
         else:
             self.quick_exit_label.grid_remove()
             self.quick_exit_check.grid_remove()
+            self.mainline_auto_next_label.grid_remove()
+            self.mainline_auto_next_check.grid_remove()
 
         self.on_rich_mode_changed()
 
@@ -5504,6 +5778,11 @@ class GameBotGUI:
             mode_text = self.mode_var.get()
             mode_map = {"环球": 0, "主线": 1, "普通远征": 2, "深渊挑战": 4, "元素试炼": 5, "寰球征途": 6}
             mode = mode_map.get(mode_text, 0)
+            if mode == 1:
+                print(
+                    f"[主线] 启动参数：自动下一关={bool(self.mainline_auto_next_var.get())} "
+                    f"秒退={bool(self.quick_exit_var.get())}"
+                )
             max_battle_count = self.max_battle_count_var.get()
             battle_time = self.battle_time_var.get()
             rich_mode = self.rich_mode_var.get()
@@ -5593,6 +5872,9 @@ class GameBotGUI:
                 friend_invite_enabled,
                 friend_name,
                 zhentu_allowed_gs=zhentu_gs if mode == 6 else None,
+                mainline_auto_next=(
+                    bool(self.mainline_auto_next_var.get()) if mode == 1 else False
+                ),
             )
             self.bot.on_battle_count_changed = self._update_battle_count
             # 正确识别/点击依赖固定客户区尺寸，开始前必须先调整
@@ -5638,6 +5920,7 @@ class GameBotGUI:
             self.friend_invite_check.config(state=tk.DISABLED)
             self.friend_name_entry.config(state=tk.DISABLED)
             self.quick_exit_check.config(state=tk.DISABLED)
+            self.mainline_auto_next_check.config(state=tk.DISABLED)
             self.background_mode_check.config(state=tk.DISABLED)
             self.match_log_check.config(state=tk.DISABLED)
             self.exclude_ammo_check.config(state=tk.DISABLED)
@@ -5702,6 +5985,7 @@ class GameBotGUI:
         self.friend_invite_check.config(state=tk.NORMAL)
         self.friend_name_entry.config(state=tk.NORMAL)
         self.quick_exit_check.config(state=tk.NORMAL)
+        self.mainline_auto_next_check.config(state=tk.NORMAL)
         self.background_mode_check.config(state=tk.NORMAL)
         self.match_log_check.config(state=tk.NORMAL)
         self.exclude_ammo_check.config(state=tk.NORMAL)
