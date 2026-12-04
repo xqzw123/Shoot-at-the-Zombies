@@ -2503,9 +2503,10 @@ class GameBot:
                 return others[0]
         return minions[0]
 
-    def run_expedition_battle_step(self, info):
+    def run_expedition_battle_step(self, info, tag="远征"):
         """战斗页一步：结算/弹窗分流/点小怪/冷却试首领。
 
+        远征与征途共用；tag 只改日志前缀。
         返回 True 表示本轮已处理，主循环 continue；任何情况下都不回退到
         「回基地 → 历练大厅 → 上滑找挑战按钮」的导航链（那会在弹窗上空滑）。
         """
@@ -2522,7 +2523,7 @@ class GameBot:
                 self.click(*pos)
                 self._log_throttled(
                     "expedition.settlement",
-                    "[远征] 点击关闭「挑战成功」结算层",
+                    f"[{tag}] 点击关闭「挑战成功」结算层",
                 )
                 time.sleep(0.2)
             return True
@@ -2533,7 +2534,7 @@ class GameBot:
                 self._expedition_avoid_minion_x = self._expedition_last_minion_x
             self._log_throttled(
                 "expedition.dialog.busy",
-                "[远征] 关卡正在挑战中，关闭弹窗并改点另一小怪",
+                f"[{tag}] 关卡正在挑战中，关闭弹窗并改点另一小怪",
             )
             return True
 
@@ -2542,7 +2543,7 @@ class GameBot:
             self._expedition_boss_try_ts = time.time()
             self._log_throttled(
                 "expedition.dialog.locked",
-                "[远征] 关卡尚未解锁，关闭弹窗，10 秒后再试首领",
+                f"[{tag}] 关卡尚未解锁，关闭弹窗，10 秒后再试首领",
             )
             return True
 
@@ -2555,7 +2556,7 @@ class GameBot:
                     self.click(*pos)
                     self._log_throttled(
                         "expedition.dialog.start",
-                        "[远征] 点击「开始挑战」关闭怪物强化弹窗",
+                        f"[{tag}] 点击「开始挑战」关闭怪物强化弹窗",
                     )
                     time.sleep(0.2)
                     return True
@@ -2568,7 +2569,7 @@ class GameBot:
             self._close_expedition_challenge_dialog()
             self._log_throttled(
                 "expedition.dialog.dead",
-                "[远征] 怪物已击败/无开始挑战，关闭弹窗并改点另一小怪",
+                f"[{tag}] 怪物已击败/无开始挑战，关闭弹窗并改点另一小怪",
             )
             return True
 
@@ -2584,7 +2585,7 @@ class GameBot:
                 kind = "OCR 100%" if t[0] == "100%" else "槽位兜底"
                 self._log_throttled(
                     "expedition.minion",
-                    f"[远征] 先点小怪调整 ({kind} @ {int(t[1])},{int(t[2])})",
+                    f"[{tag}] 先点小怪调整 ({kind} @ {int(t[1])},{int(t[2])})",
                 )
                 time.sleep(0.2)
                 return True
@@ -2596,7 +2597,7 @@ class GameBot:
         if wait > 0:
             self._log_throttled(
                 "expedition.boss.wait",
-                f"[远征] 无满血小怪，{int(wait)} 秒后再试首领",
+                f"[{tag}] 无满血小怪，{int(wait)} 秒后再试首领",
             )
             return True
         target = boss[0] if boss else top
@@ -2607,12 +2608,12 @@ class GameBot:
                 self.click(*pos)
                 self._log_throttled(
                     "expedition.boss.try",
-                    f"[远征] 试探点击首领 (OCR @ {int(target[1])},{int(target[2])})",
+                    f"[{tag}] 试探点击首领 (OCR @ {int(target[1])},{int(target[2])})",
                 )
                 time.sleep(0.2)
                 return True
         self._log_throttled(
-            "expedition.prep.wait", "[远征] 战斗准备页未见可点目标，等待渲染"
+            "expedition.prep.wait", f"[{tag}] 战斗准备页未见可点目标，等待渲染"
         )
         return True
 
@@ -4730,6 +4731,21 @@ class GameBot:
                 # 否则弹窗遮罩会让下方所有房间判定失败，进而误走"其它页面"分支
                 # 又点返回箭头，形成"自动退队→卡死"的死循环。
                 if self.find_click_leave_team_cancel():
+                    continue
+
+                # 战斗准备页/强化弹窗与房间共用「一队/二队」HUD；若不先分流，
+                # 会落到下方「其它页面」去 zhentu_navigate_to_lobby，弹窗上乱导航。
+                # 与远征共用 expedition_battle_*（含已击败关 X、占用换边、点小怪）。
+                battle_img = self.take_screenshot(force_new=True)
+                battle_texts = (
+                    self._ocr_text_boxes(battle_img, min_score=0.5)
+                    if self._get_ocr_engine() is not None else []
+                )
+                battle = self.expedition_battle_info(
+                    img=battle_img, texts=battle_texts
+                )
+                if battle:
+                    self.run_expedition_battle_step(battle, tag="征途")
                     continue
 
                 # 已准备后的等待阶段：只安静等待，不再跑任何房间判定/入口链路。

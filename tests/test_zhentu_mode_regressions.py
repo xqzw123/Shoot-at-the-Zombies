@@ -257,6 +257,21 @@ class TestZhentuGuiAndConfig(unittest.TestCase):
                       "self.find_in_huanqiu_team()"):
             self.assertNotIn(token, block)
 
+    def test_main_loop_zhentu_battle_before_room_and_nav(self):
+        """战斗准备页/强化弹窗必须先于房间判定与历练大厅导航，否则弹窗上乱导航。"""
+        main_loop = _method_source("GameBot", "main_loop")
+        block = main_loop.split("if self.mode == 6:", 1)[1].split("if self.mode in [2, 3]:", 1)[0]
+        leave = block.index("find_click_leave_team_cancel")
+        battle = block.index("expedition_battle_info")
+        step = block.index("run_expedition_battle_step")
+        nav = block.index("zhentu_navigate_to_lobby()")
+        self.assertLess(leave, battle)
+        self.assertLess(battle, step)
+        self.assertLess(step, nav)
+        self.assertIn('tag="征途"', block)
+        # 命中战斗页后必须 continue，不能落到导航
+        self.assertIn("continue", block[step:nav])
+
     def test_expedition_team_label_not_used_to_detect_zhentu_room(self):
         """旧远征队伍标签模板在征途房间只有 0.61~0.83，不能用来判定房间。
 

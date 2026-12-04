@@ -260,6 +260,18 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         bot.run_expedition_battle_step(prep)
         self.assertEqual(bot.clicks, [(739 + 392, 271 + 533)])
 
+    def test_battle_step_tag_prefix_for_zhentu(self):
+        """征途复用战斗分流时日志前缀应为「征途」。"""
+        bot = _bot()
+        logged = []
+        bot._log_throttled = lambda key, msg, interval=10: logged.append(msg)
+        bot._expedition_last_minion_x = 152
+        bot.run_expedition_battle_step(
+            {"phase": "dialog", "start": None}, tag="征途"
+        )
+        self.assertTrue(any("[征途]" in m for m in logged), logged)
+        self.assertTrue(bot.clicks, "已击败弹窗应关 X")
+
     def test_dialog_busy_closes_and_avoids_same_minion(self):
         bot = _bot()
         bot._expedition_last_minion_x = 152
