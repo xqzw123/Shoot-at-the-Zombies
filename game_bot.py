@@ -159,6 +159,9 @@ SKILL_DERIVATIVES = {
     ],
 }
 
+# 新装/无配置时优先技能默认勾选顺序（干冰 → 空投 → 枪械 → 温压）
+DEFAULT_PRIORITY_SKILLS = ["干冰弹", "空投轰炸", "枪械", "温压弹"]
+
 # 各大类默认偏好衍生（最多 3；用折叠后的展示名，OCR 子串可同时覆盖 xx / xx+）
 # 来源：docs/衍生技能默认偏好勾选.md 用户勾选
 SKILL_DEFAULT_DERIVATIVES = {
@@ -253,7 +256,7 @@ class GameBot:
         rich_mode=0,
         wait_time=60,
         quick_exit=False,
-        background_mode=True,
+        background_mode=False,
         match_log_enabled=False,
         debug_mode=False,
         recruit_click_interval=0.05,
@@ -4968,8 +4971,8 @@ class GameBotGUI:
                     else:
                         for var in self.zhentu_g_vars.values():
                             var.set(True)
-                    # 加载后台模式
-                    background_mode = config.get("background_mode", True)
+                    # 加载后台模式（缺省不勾选）
+                    background_mode = config.get("background_mode", False)
                     self.background_mode_var.set(background_mode)
                     # 加载匹配日志开关（默认关闭）
                     match_log_enabled = config.get("match_log_enabled", False)
@@ -4983,8 +4986,10 @@ class GameBotGUI:
                     recruit_click_interval = config.get("recruit_click_interval", 0.05)
                     self.recruit_interval_var.set(recruit_click_interval)
                     self.exclude_ammo_var.set(config.get("exclude_element_ammo", False))
-                    # 加载优先技能配置
-                    priority_skills = config.get("priority_skills", [])
+                    # 加载优先技能配置（缺省：干冰→空投→枪械→温压）
+                    priority_skills = config.get("priority_skills") or list(
+                        DEFAULT_PRIORITY_SKILLS
+                    )
                     for i, skill_name in enumerate(priority_skills):
                         if i < len(self.priority_skill_vars):
                             self.priority_skill_vars[i].set(skill_name)
@@ -5168,8 +5173,8 @@ class GameBotGUI:
         run_opts = ttk.Frame(self.root)
         run_opts.grid(row=3, column=2, padx=10, pady=2, sticky=tk.W)
 
-        # 后台模式（不占用鼠标键盘，游戏窗口不能最小化）
-        self.background_mode_var = tk.BooleanVar(value=True)
+        # 后台模式（不占用鼠标键盘，游戏窗口不能最小化）；默认不勾选
+        self.background_mode_var = tk.BooleanVar(value=False)
         self.background_mode_check = ttk.Checkbutton(
             run_opts,
             text="后台运行（不占用鼠标键盘）",
@@ -5258,7 +5263,12 @@ class GameBotGUI:
         self.priority_deriv_vars = []
         self.priority_deriv_combos = []
         for i in range(5):
-            var = tk.StringVar(value="")
+            default = (
+                DEFAULT_PRIORITY_SKILLS[i]
+                if i < len(DEFAULT_PRIORITY_SKILLS)
+                else ""
+            )
+            var = tk.StringVar(value=default)
             self.priority_skill_vars.append(var)
             combo = ttk.Combobox(
                 self.root,
@@ -5289,6 +5299,8 @@ class GameBotGUI:
                 row_combos.append(dcombo)
             self.priority_deriv_vars.append(row_vars)
             self.priority_deriv_combos.append(row_combos)
+            if default:
+                self._fill_derivative_defaults(i, default, force=True)
 
         # 按钮框架
         button_frame = ttk.Frame(self.root)
