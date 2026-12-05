@@ -35,6 +35,7 @@ def _method_source(class_name: str, method_name: str) -> str:
 
 _DEFAULT_ZHENTU_TITLES = (
     "zhentu-title-beast.png",
+    "zhentu-title-lab.png",
     "zhentu-title-deep-a.png",
     "zhentu-title-deep-b.png",
     "zhentu-title-mist.png",
@@ -320,7 +321,7 @@ class TestZhentuGuiAndConfig(unittest.TestCase):
     def test_g_checkbox_config_and_start_wiring(self):
         src = _game_bot_source()
         self.assertIn("ZHENTU_G_MAP", src)
-        self.assertIn("zhentu-title-lab.png", src)  # G2 预留
+        self.assertIn("zhentu-title-lab.png", src)  # G2 冰封实验室
         self.assertIn("zhentu_g_vars", _method_source("GameBotGUI", "create_widgets"))
         self.assertIn("zhentu_allowed_gs", _method_source("GameBotGUI", "save_config"))
         self.assertIn("zhentu_allowed_gs", _method_source("GameBotGUI", "load_config"))
@@ -437,6 +438,33 @@ class TestZhentuReadyWait(unittest.TestCase):
             src = _method_source("GameBot", name)
             self.assertIn("self.zhentu_ready_waiting = False", src)
 
+    def test_room_branch_recognises_ready_waiting_state(self):
+        """等待结束回到正常判定后，已准备态必须仍被判成房间。"""
+        main_loop = _method_source("GameBot", "main_loop")
+        block = main_loop.split("if self.mode == 6:", 1)[1].split("if self.mode in [2, 3]:", 1)[0]
+        room = block.split("# 征途房间页（准备/组队大厅）", 1)[1].split("self.zhentu_verify_room_title()", 1)[0]
+        self.assertIn('find_template("zhentu-cancel-ready.png", 0.9)', room)
+
+    def test_room_miss_captures_evidence(self):
+        """房间判据落空必须取证（分数+现场帧），不允许凭猜测改判据。"""
+        main_loop = _method_source("GameBot", "main_loop")
+        block = main_loop.split("if self.mode == 6:", 1)[1].split("if self.mode in [2, 3]:", 1)[0]
+        self.assertGreaterEqual(block.count("self.zhentu_diag_room_scores("), 3)
+        src = _method_source("GameBot", "zhentu_diag_room_scores")
+        self.assertIn("take_screenshot(force_new=True)", src)
+        self.assertIn("cv2.imwrite", src)
+        self.assertIn("zhentu-cancel-ready.png", src)
+
+    def test_mode6_wait_time_is_three_minutes(self):
+        """征途队伍等待上限放宽到 180 秒，其它模式仍是 60 秒。"""
+        src = _game_bot_source()
+        self.assertIn("ZHENTU_TEAM_WAIT_SECONDS = 180", src)
+        start = _method_source("GameBotGUI", "start_bot")
+        self.assertIn("wait_time = 60", start)
+        block = start.split("if mode == 6:", 1)[1].split("friend_invite_enabled", 1)[0]
+        self.assertIn("wait_time = ZHENTU_TEAM_WAIT_SECONDS", block)
+        self.assertIn("wait_time,", start)  # 传给 GameBot 的第 7 个位置参数
+
 
 class UnifiedNavigationTests(unittest.TestCase):
     """从任意页面都能统一导航进历练大厅，不卡在基地页上滑。"""
@@ -516,10 +544,39 @@ class TestZhentuRoomTitleWhitelist(unittest.TestCase):
 
     TITLES = (
         "zhentu-title-beast.png",
+        "zhentu-title-lab.png",
         "zhentu-title-deep-a.png",
         "zhentu-title-deep-b.png",
         "zhentu-title-mist.png",
     )
+
+    def test_lab_title_hits_g2_room_and_nothing_else(self):
+        """G2 冰封实验室标题：命中自己房间，且不误命中远征/其它征途房间。"""
+        cv2 = self._cv2()
+        if cv2 is None:
+            self.skipTest("opencv 不可用")
+        lab = cv2.imread(os.path.join(ROOT, "templates", "zhentu-title-lab.png"))
+        room = cv2.imread(os.path.join(ROOT, "screenshots", "zhentu_room_lab.jpg"))
+        self.assertIsNotNone(lab, "缺少 templates/zhentu-title-lab.png")
+        self.assertIsNotNone(room, "缺少 screenshots/zhentu_room_lab.jpg")
+        h, w = lab.shape[:2]
+        self.assertLess(h, 80, "G2 标题模板过高(%dpx)，可能混入了限时时长条" % h)
+        self.assertGreater(w, 100, "G2 标题模板过窄(%dpx)，可能没裁全文字" % w)
+        score = lambda im, t: float(cv2.minMaxLoc(
+            cv2.matchTemplate(im, t, cv2.TM_CCOEFF_NORMED))[1])
+        # G2 两张房间图：房主态(开始游戏) + 非房主态(准备)，都必须命中
+        for shot in ("zhentu_room_lab.jpg", "zhentu_nav_two_swipes.png"):
+            img = cv2.imread(os.path.join(ROOT, "screenshots", shot))
+            self.assertIsNotNone(img, "缺少 G2 房间截图 %s" % shot)
+            self.assertGreaterEqual(score(img, lab), 0.85,
+                                    "%s 未命中冰封实验室标题" % shot)
+        others = ["expedition_room_dark_abbey.png", "g_921097df.jpg",
+                  "g_c2a99bff.jpg", "g_df91b6a1.jpg", "g_fdae4140.jpg"]
+        for shot in others:
+            img = cv2.imread(os.path.join(ROOT, "screenshots", shot))
+            self.assertIsNotNone(img, "缺少截图 %s" % shot)
+            self.assertLess(score(img, lab), 0.7,
+                            "冰封实验室标题误命中 %s" % shot)
 
     def test_whitelist_templates_exist(self):
         for name in self.TITLES + ("zhentu-leave-sure.png",):
@@ -657,11 +714,28 @@ class TestZhentuRoomTitleWhitelist(unittest.TestCase):
         main_loop = _method_source("GameBot", "main_loop")
         block = main_loop.split("if self.mode == 6:", 1)[1].split("if self.mode in [2, 3]:", 1)[0]
         self.assertGreaterEqual(block.count("self.zhentu_verify_room_title()"), 2)
-        self.assertGreaterEqual(block.count("self.zhentu_leave_wrong_room()"), 2)
+        self.assertGreaterEqual(block.count("self.zhentu_rejoin_hall()"), 2)
         # 白名单判定必须发生在房间分支内，不能在大厅/入口分支
         room = block.index('self.find_template("zhentu-team-hall.png", 0.85)')
         verify = block.index("self.zhentu_verify_room_title()")
         self.assertLess(room, verify)
+
+    def test_wrong_room_rejoins_instead_of_leaving(self):
+        """标题不在白名单：不退队，直接在当前房间重新「组队大厅 → 快速加入」。"""
+        main_loop = _method_source("GameBot", "main_loop")
+        block = main_loop.split("if self.mode == 6:", 1)[1].split("if self.mode in [2, 3]:", 1)[0]
+        self.assertNotIn("self.zhentu_leave_wrong_room()", block)
+        self.assertNotIn("退出重进", block)
+        marker = "if not self.zhentu_verify_room_title():"
+        self.assertEqual(block.count(marker), 2, "房间分支应各有一次白名单判定")
+        idx = block.find(marker)
+        while idx != -1:
+            tail = block[idx:idx + 400]
+            self.assertIn("self.zhentu_rejoin_hall()", tail,
+                          "白名单未命中后必须重新快速加入")
+            self.assertLess(tail.index("self.zhentu_rejoin_hall()"), tail.index("continue"),
+                            "重新加入后必须 continue，避免同轮继续点准备")
+            idx = block.find(marker, idx + 1)
 
     def test_main_loop_skips_join_when_navigation_fails(self):
         """导航失败时不能再滚卡片——在基地页滚只会一直刷「未找到征途卡片」。"""
@@ -775,6 +849,24 @@ class TestZhentuRoomTitleWhitelist(unittest.TestCase):
                 return (10, 20)
             if name == "zhentu-team-hall.png":
                 return (30, 40)  # 房间按钮命中
+            return None
+
+        with mock.patch.object(bot, "find_template", create=True, side_effect=fake_find):
+            self.assertFalse(bot.zhentu_in_lobby())
+
+    def test_in_lobby_excludes_ready_waiting_room(self):
+        """已准备态只剩「取消准备」+返回箭头：不能判成大厅。
+
+        等待结束回到正常判定时，若房间被当成大厅就会走入口链路，
+        在房间里刷「未识别当前页面(既非基地也非大厅)」并反复上滑。
+        """
+        bot = _bind_method("zhentu_in_lobby")
+
+        def fake_find(name, threshold=0.8):
+            if name in ("zhentu-back.png", "return-1.png"):
+                return (10, 20)  # 房间页也有返回箭头
+            if name == "zhentu-cancel-ready.png":
+                return (30, 40)  # 只有取消准备命中
             return None
 
         with mock.patch.object(bot, "find_template", create=True, side_effect=fake_find):

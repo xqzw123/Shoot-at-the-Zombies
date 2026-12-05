@@ -221,14 +221,18 @@ def derivative_choices_for(skill_name):
     return collapse_derivative_labels(SKILL_DERIVATIVES.get(skill_name, []))
 
 
-# 寰球征途 G1–G4 → 房间标题模板。G2 冰封实验室模板周五补截图后再裁。
+# 寰球征途 G1–G4 → 房间标题模板（只裁标题文字+问号图标，不带下方限时时长条）。
 ZHENTU_G_ORDER = ("G1", "G2", "G3", "G4")
 ZHENTU_G_MAP = {
     "G1": ("zhentu-title-beast.png",),                          # 巨兽巢穴
-    "G2": ("zhentu-title-lab.png",),                            # 冰封实验室（缺模板）
+    "G2": ("zhentu-title-lab.png",),                            # 冰封实验室
     "G3": ("zhentu-title-deep-a.png", "zhentu-title-deep-b.png"),  # 深海遗迹
     "G4": ("zhentu-title-mist.png",),                           # 雾隐秘坛
 }
+
+
+# 征途队伍等待上限（秒）：其它模式沿用 60 秒，征途放宽到 3 分钟。
+ZHENTU_TEAM_WAIT_SECONDS = 180
 
 
 def zhentu_titles_for_gs(allowed_gs, template_dir="templates"):
@@ -3384,10 +3388,60 @@ class GameBot:
                 self._wait_render(0.8)
         return False
 
+    def zhentu_diag_room_scores(self, tag="征途", min_interval=10.0):
+        """房间判据落空时的现场取证：打印各判据分数并保存当前帧。
+
+        用途：房间/大厅判定失败时，直接回答"这一帧到底哪个模板没命中"，
+        避免凭猜测改判据。节流 min_interval 秒，避免主循环刷屏和堆截图。
+        """
+        now = time.time()
+        if now - getattr(self, "_zhentu_diag_last", 0) < min_interval:
+            return
+        self._zhentu_diag_last = now
+        img = self.take_screenshot(force_new=True)
+        if img is None:
+            print(f"[{tag}诊断] 截图失败，无法取证")
+            return
+        names = [
+            "zhentu-cancel-ready.png",
+            "expedition-ready.png",
+            "start-game-button.png",
+            "zhentu-team-hall.png",
+            "expedition-team-hall.png",
+            "zhentu-back.png",
+            "return-1.png",
+            "experience.png",
+        ] + list(getattr(self, "zhentu_title_templates", None) or ())
+        parts = []
+        for name in names:
+            tpl = self.template_cache.get(name)
+            if tpl is None:
+                tpl = cv2.imread(os.path.join(self.template_dir, name))
+                if tpl is not None:
+                    self.template_cache[name] = tpl
+            if tpl is None:
+                parts.append(f"{name}=缺模板")
+                continue
+            if tpl.shape[0] > img.shape[0] or tpl.shape[1] > img.shape[1]:
+                parts.append(f"{name}=模板过大")
+                continue
+            score = float(cv2.minMaxLoc(
+                cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED))[1])
+            parts.append(f"{name}={score:.3f}")
+        print(f"[{tag}诊断] 房间判据分数: " + ", ".join(parts))
+        path = os.path.join(self.screenshot_dir, f"zhentu_diag_{int(now)}.png")
+        try:
+            cv2.imwrite(path, img)
+            print(f"[{tag}诊断] 已保存现场帧: {path}")
+        except Exception as exc:
+            print(f"[{tag}诊断] 保存现场帧失败: {exc}")
+
     def zhentu_leave_wrong_room(self):
         """误入非征途房间（远征）：返回箭头 → 确定离开 → 统一导航重进征途。
 
-        仅在「已确认是房间页 + 标题白名单未命中」时调用。
+        主循环已不再调用：白名单未命中时改为留在当前房间重新
+        「组队大厅 → 快速加入」(zhentu_rejoin_hall)，省掉退队+重走入口链路。
+        本方法保留作手动/兜底入口。
         注意：离开队伍确认框要点「确定」(zhentu-leave-sure.png) 而不是
         「取消」(leave-cancel.png)——取消是留在队伍用的。
         """
@@ -3428,6 +3482,10 @@ class GameBot:
             self.find_template("expedition-ready.png", 0.9)
             or self.find_template("zhentu-team-hall.png", 0.85)
             or self.find_template("start-game-button.png", 0.85)
+            # 已准备态按钮是「取消准备」，上面三个都不命中；不加这条会把
+            # 已准备房间当成大厅（返回箭头在房间页也匹配 0.93~0.96）。
+            # 实测该模板在非已准备页面最高 0.671，0.9 阈值不会误排除大厅。
+            or self.find_template("zhentu-cancel-ready.png", 0.9)
         )
         return not in_room
 
@@ -5035,6 +5093,8 @@ class GameBot:
                         self._wait_render(1.0)
                         continue
                     # 离开房间或等待超时：退出等待，回到正常判定
+                    # 判据落空时先取证（分数+现场帧），再决定后续怎么改。
+                    self.zhentu_diag_room_scores("征途")
                     self.zhentu_ready_waiting = False
                     print("[征途] 等待结束，重新检测房间状态")
 
@@ -5049,11 +5109,11 @@ class GameBot:
                 # → 快速加入，绝不点「开始游戏」（房主点它=出票）。
                 if self.find_template("start-game-button.png", 0.85):
                     # 房间按钮通用，误入远征房间时也会出现「开始游戏」。
-                    # 先用副本标题白名单确认，非征途房间直接退出重进，
-                    # 避免在远征房间反复重加（不出票但会一直打错副本）。
+                    # 用副本标题白名单区分：不在已勾选档位内也不退队，
+                    # 直接在当前房间重新点「组队大厅 → 快速加入」换一队。
                     if not self.zhentu_verify_room_title():
-                        print("[征途] 房间标题不在已勾选档位内，退出重进")
-                        self.zhentu_leave_wrong_room()
+                        print("[征途] 房间标题不在已勾选档位内，重新组队大厅快速加入")
+                        self.zhentu_rejoin_hall()
                         continue
                     print("[征途] 检测到房主状态(开始游戏)，重新组队大厅快速加入")
                     self.zhentu_rejoin_hall()
@@ -5072,12 +5132,16 @@ class GameBot:
                     self.find_template("expedition-ready.png", 0.9)
                     or self.find_template("zhentu-team-hall.png", 0.85)
                     or self.find_template("expedition-team-hall.png", 0.7)
+                    # 已准备态只剩「取消准备」：不加这条，等待结束后会掉进
+                    # 下方大厅/其它页面分支，在房间里刷「未识别当前页面」。
+                    or self.find_template("zhentu-cancel-ready.png", 0.9)
                 ):
                     # 房间按钮、队伍标签在征途/远征完全通用，只有副本标题能区分。
-                    # 未勾选档位 / 误入远征：白名单未命中就退出重进。
+                    # 未勾选档位 / 误入远征：白名单未命中也不退队，
+                    # 直接在当前房间重新点「组队大厅 → 快速加入」换一队。
                     if not self.zhentu_verify_room_title():
-                        print("[征途] 房间标题不在已勾选档位内，退出重进")
-                        self.zhentu_leave_wrong_room()
+                        print("[征途] 房间标题不在已勾选档位内，重新组队大厅快速加入")
+                        self.zhentu_rejoin_hall()
                         continue
                     self.find_click_expedition_continue()
                     self.find_click_close()
@@ -5088,6 +5152,10 @@ class GameBot:
                 # 不能只用卡片锚点：刚进大厅征途卡片在页面下方没露出，标题只有
                 # 0.895 会漏判，导致已在厅内却反复导航刷「导航未成功」。
                 if self.zhentu_in_lobby() or self.find_zhentu_challenge_anchor() or self.find_zhentu_title():
+                    # 大厅页必有 experience.png；它不命中说明这帧可能不是大厅
+                    # （例如已准备态房间被误判成大厅），先取证再走入口链路。
+                    if not self.find_template("experience.png", 0.85):
+                        self.zhentu_diag_room_scores("征途")
                     self.zhentu_join_team()
                     continue
 
@@ -5097,6 +5165,7 @@ class GameBot:
                 # 反复上滑刷「未找到征途卡片」。
                 # 关键：只有确认进入历练大厅(join 前 nav 成功)才走入口链路；
                 # 否则在错误页面滚卡片只会一直刷「未找到征途卡片」，先重试导航。
+                self.zhentu_diag_room_scores("征途")
                 if not self.zhentu_navigate_to_lobby():
                     continue
                 self.zhentu_join_team()
@@ -5787,6 +5856,8 @@ class GameBotGUI:
             battle_time = self.battle_time_var.get()
             rich_mode = self.rich_mode_var.get()
             quick_exit = self.quick_exit_var.get()
+            # 队伍内等待上限：默认 60 秒；征途放宽到 3 分钟（等队友凑齐更久）
+            wait_time = 60
             # 寰球征途只走组队大厅快速加入：不出票、不秒退，避免旧配置残留影响
             zhentu_gs = [
                 g for g in ZHENTU_G_ORDER if self.zhentu_g_vars[g].get()
@@ -5794,6 +5865,7 @@ class GameBotGUI:
             if mode == 6:
                 rich_mode = 0
                 quick_exit = False
+                wait_time = ZHENTU_TEAM_WAIT_SECONDS
                 if not zhentu_gs:
                     messagebox.showerror("错误", "请至少勾选一个征途副本（G1–G4）")
                     return
@@ -5802,7 +5874,7 @@ class GameBotGUI:
                     messagebox.showerror(
                         "错误",
                         "已勾选档位尚无标题模板可用。\n"
-                        "G2 冰封实验室周五补截图后再选；请先勾选 G1/G3/G4。",
+                        "请确认 templates/ 下对应 zhentu-title-*.png 存在。",
                     )
                     return
                 if missing:
@@ -5810,6 +5882,7 @@ class GameBotGUI:
                         "[征途] 启动：已勾选但缺模板的档位将跳过识别: "
                         + ", ".join(g for g, _ in missing)
                     )
+                print(f"[征途] 队伍等待上限 {wait_time} 秒")
             # 普通/困难远征 11-30 起取消秒退，避免 config 里 quick_exit=true 残留生效
             if mode in (2, 3):
                 quick_exit = False
@@ -5860,7 +5933,7 @@ class GameBotGUI:
                 mode,
                 priority_skills,
                 rich_mode,
-                60,
+                wait_time,
                 quick_exit,
                 self.background_mode_var.get(),
                 self.match_log_var.get(),
