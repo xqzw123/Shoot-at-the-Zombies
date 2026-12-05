@@ -162,6 +162,22 @@ SKILL_DERIVATIVES = {
 # 新装/无配置时优先技能默认勾选顺序（干冰 → 空投 → 枪械 → 温压）
 DEFAULT_PRIORITY_SKILLS = ["干冰弹", "空投轰炸", "枪械", "温压弹"]
 
+# 技能方案（方案1~3）默认优先技能；每套最多 5 格，不足留空。
+# 方案1 = 原有代码默认值；方案2/3 = 用户指定的不同模式组合。
+SKILL_PRESET_ORDER = (1, 2, 3)
+SKILL_PRESET_DEFAULT_SKILLS = {
+    1: ["干冰弹", "空投轰炸", "枪械", "温压弹"],
+    2: ["空投轰炸", "温压弹", "时空裂隙", "装甲车"],
+    3: ["时空裂隙", "跃迁电子", "电极柱", "电磁穿刺"],
+}
+# 优先技能行数（GUI 与配置规整共用）
+PRIORITY_SLOT_COUNT = 5
+# 每行偏好衍生个数
+DERIVATIVE_SLOT_COUNT = 3
+# GUI 布局：row 0~6 为标题/模式/选项，row 7 为「技能方案」单选行，
+# 5 行优先技能从 row 8 开始；其后的按钮/状态/控制台依次顺延。
+SKILL_ROW_BASE = 8
+
 # 各大类默认偏好衍生（最多 3；用折叠后的展示名，OCR 子串可同时覆盖 xx / xx+）
 # 来源：docs/衍生技能默认偏好勾选.md 用户勾选
 SKILL_DEFAULT_DERIVATIVES = {
@@ -219,6 +235,69 @@ def collapse_derivative_labels(names):
 def derivative_choices_for(skill_name):
     """某大类可供选择的衍生展示名（已折叠）。"""
     return collapse_derivative_labels(SKILL_DERIVATIVES.get(skill_name, []))
+
+
+def _pad_slots(values, count):
+    """把列表补/截到固定长度，None/空白归一为空串。"""
+    out = [(str(v).strip() if v is not None else "") for v in list(values or [])[:count]]
+    while len(out) < count:
+        out.append("")
+    return out
+
+
+def default_preset_skills(index):
+    """方案 index 的默认优先技能（固定 PRIORITY_SLOT_COUNT 格）。"""
+    return _pad_slots(SKILL_PRESET_DEFAULT_SKILLS.get(index, []), PRIORITY_SLOT_COUNT)
+
+
+def default_preset_derivatives(index):
+    """方案 index 的默认偏好衍生 {技能名: [3格]}，按 SKILL_DEFAULT_DERIVATIVES 填。"""
+    out = {}
+    for name in default_preset_skills(index):
+        if not name:
+            continue
+        out[name] = _pad_slots(
+            SKILL_DEFAULT_DERIVATIVES.get(name, []), DERIVATIVE_SLOT_COUNT
+        )
+    return out
+
+
+def default_skill_preset(index):
+    """方案 index 的完整默认数据。"""
+    return {
+        "priority_skills": default_preset_skills(index),
+        "priority_derivatives": default_preset_derivatives(index),
+    }
+
+
+def default_skill_presets():
+    """三套方案的默认数据 {1:..., 2:..., 3:...}。"""
+    return {i: default_skill_preset(i) for i in SKILL_PRESET_ORDER}
+
+
+def normalize_preset(raw):
+    """把 config 里的一套方案规整成 {priority_skills:[5], priority_derivatives:{名:[3]}}。
+
+    缺失/非法一律回落到方案默认，保证 GUI 读到的结构恒定。
+    """
+    raw = raw if isinstance(raw, dict) else {}
+    raw_skills = raw.get("priority_skills")
+    skills = _pad_slots(
+        raw_skills if isinstance(raw_skills, list) else [], PRIORITY_SLOT_COUNT
+    )
+    raw_deriv = raw.get("priority_derivatives")
+    raw_deriv = raw_deriv if isinstance(raw_deriv, dict) else {}
+    derivatives = {}
+    for name in skills:
+        if not name:
+            continue
+        if name in raw_deriv:
+            derivatives[name] = _pad_slots(raw_deriv.get(name), DERIVATIVE_SLOT_COUNT)
+        else:
+            derivatives[name] = _pad_slots(
+                SKILL_DEFAULT_DERIVATIVES.get(name, []), DERIVATIVE_SLOT_COUNT
+            )
+    return {"priority_skills": skills, "priority_derivatives": derivatives}
 
 
 # 寰球征途 G1–G4 → 房间标题模板（只裁标题文字+问号图标，不带下方限时时长条）。
@@ -5242,7 +5321,7 @@ class GameBotGUI:
             self.root.title(window_title())
         except Exception:
             self.root.title("向僵尸开炮助手")
-        self.root.geometry("760x860")
+        self.root.geometry("760x920")
         self.root.resizable(True, True)
 
         self.bot = None
@@ -5317,27 +5396,40 @@ class GameBotGUI:
                     recruit_click_interval = config.get("recruit_click_interval", 0.05)
                     self.recruit_interval_var.set(recruit_click_interval)
                     self.exclude_ammo_var.set(config.get("exclude_element_ammo", False))
-                    # 加载优先技能配置（缺省：干冰→空投→枪械→温压）
-                    priority_skills = config.get("priority_skills") or list(
-                        DEFAULT_PRIORITY_SKILLS
-                    )
-                    for i, skill_name in enumerate(priority_skills):
-                        if i < len(self.priority_skill_vars):
-                            self.priority_skill_vars[i].set(skill_name)
-                    priority_derivatives = config.get("priority_derivatives", {})
-                    for i, skill_var in enumerate(self.priority_skill_vars):
-                        skill_name = skill_var.get()
-                        self._fill_derivative_defaults(i, skill_name, force=True)
-                        names = priority_derivatives.get(skill_name, [])
-                        if any(n and str(n).strip() for n in names):
-                            choices = [""] + derivative_choices_for(skill_name)
-                            for j in range(3):
-                                val = names[j] if j < len(names) else ""
-                                val = (val or "").strip()
-                                if val and val not in choices:
-                                    choices.append(val)
-                                self.priority_deriv_combos[i][j]["values"] = choices
-                                self.priority_deriv_vars[i][j].set(val)
+                    # 加载技能方案（方案1~3）
+                    # 新格式 skill_presets；旧配置无该字段时，把 priority_skills /
+                    # priority_derivatives 迁移为方案1，方案2/3 用默认值。
+                    saved_presets = config.get("skill_presets")
+                    if isinstance(saved_presets, dict) and saved_presets:
+                        for idx in SKILL_PRESET_ORDER:
+                            raw = saved_presets.get(str(idx))
+                            if raw is None:
+                                raw = saved_presets.get(idx)
+                            if isinstance(raw, dict):
+                                self.skill_presets[idx] = normalize_preset(raw)
+                            else:
+                                self.skill_presets[idx] = default_skill_preset(idx)
+                    else:
+                        legacy = {
+                            "priority_skills": config.get("priority_skills"),
+                            "priority_derivatives": config.get(
+                                "priority_derivatives"
+                            ),
+                        }
+                        if legacy["priority_skills"] or legacy["priority_derivatives"]:
+                            self.skill_presets[1] = normalize_preset(legacy)
+                            print(
+                                "[技能方案] 已把旧配置迁移为方案1，方案2/3 使用默认值"
+                            )
+                    active = config.get("active_preset", 1)
+                    try:
+                        active = int(active)
+                    except (TypeError, ValueError):
+                        active = 1
+                    if active not in SKILL_PRESET_ORDER:
+                        active = 1
+                    self.preset_var.set(active)
+                    self._apply_preset_to_gui(active)
                     # 触发模式变化更新显示
                     self.on_mode_changed(None)
                     self.on_skill_selected(None)
@@ -5355,9 +5447,56 @@ class GameBotGUI:
             out[skill_name] = names
         return out
 
+    def _collect_current_preset(self):
+        """当前 GUI → 单套方案结构。"""
+        return {
+            "priority_skills": [var.get() for var in self.priority_skill_vars],
+            "priority_derivatives": self._collect_priority_derivatives(),
+        }
+
+    def _apply_preset_to_gui(self, index):
+        """把方案 index 的内容写进 5 行下拉（技能 + 衍生），不改内存态以外的东西。"""
+        preset = self.skill_presets.get(index) or default_skill_preset(index)
+        skills = _pad_slots(preset.get("priority_skills"), PRIORITY_SLOT_COUNT)
+        derivatives = preset.get("priority_derivatives") or {}
+        for i in range(PRIORITY_SLOT_COUNT):
+            skill_name = skills[i]
+            self.priority_skill_vars[i].set(skill_name)
+            self._fill_derivative_defaults(i, skill_name, force=True)
+            names = _pad_slots(derivatives.get(skill_name), DERIVATIVE_SLOT_COUNT)
+            if skill_name:
+                choices = [""] + derivative_choices_for(skill_name)
+                for j in range(DERIVATIVE_SLOT_COUNT):
+                    val = names[j]
+                    if val and val not in choices:
+                        choices.append(val)
+                    self.priority_deriv_combos[i][j]["values"] = choices
+                    self.priority_deriv_vars[i][j].set(val)
+        self._current_preset = index
+        # 刷新互斥候选
+        self.on_skill_selected(None)
+
+    def on_preset_changed(self):
+        """方案单选切换：先把当前 GUI 存回旧方案，再载入新方案。"""
+        try:
+            new_index = int(self.preset_var.get())
+        except (TypeError, ValueError):
+            new_index = 1
+        if new_index not in SKILL_PRESET_ORDER:
+            new_index = 1
+        old_index = getattr(self, "_current_preset", 1)
+        if new_index == old_index:
+            return
+        self.skill_presets[old_index] = self._collect_current_preset()
+        self._apply_preset_to_gui(new_index)
+        print(f"[技能方案] 已切换到方案{new_index}")
+
     def save_config(self):
         """保存当前配置"""
         try:
+            # 存盘前把 GUI 当前内容回写到当前方案，避免未切换时丢失编辑
+            active = getattr(self, "_current_preset", 1)
+            self.skill_presets[active] = self._collect_current_preset()
             config = {
                 "game_title": self.game_title_var.get(),
                 "mode": self.mode_var.get(),
@@ -5375,8 +5514,13 @@ class GameBotGUI:
                 "zhentu_allowed_gs": [
                     g for g in ZHENTU_G_ORDER if self.zhentu_g_vars[g].get()
                 ],
+                # 顶层字段保留为当前方案内容，兼容旧版本读取
                 "priority_skills": [var.get() for var in self.priority_skill_vars],
                 "priority_derivatives": self._collect_priority_derivatives(),
+                "active_preset": active,
+                "skill_presets": {
+                    str(idx): self.skill_presets[idx] for idx in SKILL_PRESET_ORDER
+                },
             }
             with open(self.CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(config, f, ensure_ascii=False, indent=2)
@@ -5384,7 +5528,7 @@ class GameBotGUI:
             print(f"保存配置失败: {e}")
 
     def create_widgets(self):
-        for i in range(17):
+        for i in range(SKILL_ROW_BASE + PRIORITY_SLOT_COUNT + 5):
             self.root.grid_rowconfigure(i, minsize=40)
 
         # 游戏标题
@@ -5588,9 +5732,30 @@ class GameBotGUI:
             row=6, column=2, padx=5, pady=5, sticky=tk.W
         )
 
+        # 技能方案选择：独占一行，排在 5 行优先技能的上方
+        # 方案1~3：每套独立保存 5 行技能 + 衍生，切方案时先存当前再载入目标。
+        preset_frame = ttk.Frame(self.root)
+        preset_frame.grid(row=7, column=0, columnspan=3, padx=10, pady=(5, 0), sticky=tk.W)
+        ttk.Label(preset_frame, text="技能方案:").pack(side=tk.LEFT, padx=(0, 6))
+        self.preset_var = tk.IntVar(value=1)
+        self.preset_radios = []
+        for idx in SKILL_PRESET_ORDER:
+            radio = ttk.Radiobutton(
+                preset_frame,
+                text=f"方案{idx}",
+                variable=self.preset_var,
+                value=idx,
+                command=self.on_preset_changed,
+            )
+            radio.pack(side=tk.LEFT, padx=(0, 8))
+            self.preset_radios.append(radio)
+        # 三套方案的内存态（GUI 是当前方案的可编辑视图）
+        self.skill_presets = default_skill_presets()
+        self._current_preset = 1
+
         # 优先技能选项（5个）+ 每技能最多 3 个偏好衍生名
         ttk.Label(self.root, text="优先技能/偏好衍生:").grid(
-            row=7, column=0, padx=10, pady=5, sticky=tk.W
+            row=SKILL_ROW_BASE, column=0, padx=10, pady=5, sticky=tk.W
         )
 
         # 获取技能名称列表
@@ -5601,12 +5766,9 @@ class GameBotGUI:
         self.priority_skill_combos = []
         self.priority_deriv_vars = []
         self.priority_deriv_combos = []
-        for i in range(5):
-            default = (
-                DEFAULT_PRIORITY_SKILLS[i]
-                if i < len(DEFAULT_PRIORITY_SKILLS)
-                else ""
-            )
+        preset1 = self.skill_presets[1]
+        for i in range(PRIORITY_SLOT_COUNT):
+            default = preset1["priority_skills"][i]
             var = tk.StringVar(value=default)
             self.priority_skill_vars.append(var)
             combo = ttk.Combobox(
@@ -5616,12 +5778,12 @@ class GameBotGUI:
                 width=12,
                 state="readonly",
             )
-            combo.grid(row=7 + i, column=1, padx=10, pady=3, sticky=tk.W)
+            combo.grid(row=SKILL_ROW_BASE + i, column=1, padx=10, pady=3, sticky=tk.W)
             combo.bind("<<ComboboxSelected>>", self.on_skill_selected)
             self.priority_skill_combos.append(combo)
 
             deriv_frame = ttk.Frame(self.root)
-            deriv_frame.grid(row=7 + i, column=2, padx=5, pady=3, sticky=tk.W)
+            deriv_frame.grid(row=SKILL_ROW_BASE + i, column=2, padx=5, pady=3, sticky=tk.W)
             ttk.Label(deriv_frame, text=f"P{i+1}衍生").pack(side=tk.LEFT, padx=(0, 4))
             row_vars, row_combos = [], []
             for j in range(3):
@@ -5643,7 +5805,7 @@ class GameBotGUI:
 
         # 按钮框架
         button_frame = ttk.Frame(self.root)
-        button_frame.grid(row=12, column=0, columnspan=3, padx=10, pady=20)
+        button_frame.grid(row=SKILL_ROW_BASE + PRIORITY_SLOT_COUNT, column=0, columnspan=3, padx=10, pady=20)
 
         # 开始按钮
         self.start_btn = ttk.Button(
@@ -5682,24 +5844,25 @@ class GameBotGUI:
         # 状态标签
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(self.root, textvariable=self.status_var, foreground="green").grid(
-            row=13, column=0, columnspan=3, padx=10, pady=10, sticky=tk.W
+            row=SKILL_ROW_BASE + PRIORITY_SLOT_COUNT + 1, column=0, columnspan=3, padx=10, pady=10, sticky=tk.W
         )
 
         # 战斗次数标签
         self.battle_count_var = tk.StringVar(value="战斗次数: 0")
         ttk.Label(
             self.root, textvariable=self.battle_count_var, foreground="blue"
-        ).grid(row=14, column=0, columnspan=3, padx=10, pady=5, sticky=tk.W)
+        ).grid(row=SKILL_ROW_BASE + PRIORITY_SLOT_COUNT + 2, column=0, columnspan=3, padx=10, pady=5, sticky=tk.W)
 
         # 提示标签
         ttk.Label(self.root, text="提示: 按ESC键暂停脚本", foreground="blue").grid(
-            row=15, column=0, columnspan=3, padx=10, pady=5, sticky=tk.W
+            row=SKILL_ROW_BASE + PRIORITY_SLOT_COUNT + 3, column=0, columnspan=3, padx=10, pady=5, sticky=tk.W
         )
 
         # 控制台输出区域
+        console_row = SKILL_ROW_BASE + PRIORITY_SLOT_COUNT + 4
         console_frame = ttk.LabelFrame(self.root, text="控制台输出")
-        console_frame.grid(row=16, column=0, columnspan=3, padx=10, pady=10, sticky=tk.W + tk.E + tk.N + tk.S)
-        self.root.grid_rowconfigure(16, minsize=150)
+        console_frame.grid(row=console_row, column=0, columnspan=3, padx=10, pady=10, sticky=tk.W + tk.E + tk.N + tk.S)
+        self.root.grid_rowconfigure(console_row, minsize=150)
 
         self.console_text = scrolledtext.ScrolledText(
             console_frame, width=70, height=8, state=tk.NORMAL, wrap=tk.WORD
@@ -5970,6 +6133,7 @@ class GameBotGUI:
                 print(f"[互环] 已开启：对方「{friend_name}」，默认我先拉（对局中启动则按画面房主判定）")
             if exclude_ammo:
                 print("[选技能] 已开启：排除枪械「元素弹药」")
+            print(f"[技能方案] 当前使用方案{getattr(self, '_current_preset', 1)}")
             for fam, names in priority_derivatives.items():
                 prefs = [n for n in names if n]
                 if prefs:
@@ -6005,6 +6169,8 @@ class GameBotGUI:
             for row in self.priority_deriv_combos:
                 for dcombo in row:
                     dcombo.config(state=tk.DISABLED)
+            for radio in self.preset_radios:
+                radio.config(state=tk.DISABLED)
             self.resize_btn.config(state=tk.DISABLED)
 
             # 创建并启动线程
@@ -6070,6 +6236,8 @@ class GameBotGUI:
         for row in self.priority_deriv_combos:
             for dcombo in row:
                 dcombo.config(state="readonly")
+        for radio in self.preset_radios:
+            radio.config(state=tk.NORMAL)
         self.resize_btn.config(state=tk.NORMAL)
 
     def resize_window(self):
