@@ -22,6 +22,13 @@ DIALOG = (
     "C:/Users/Administrator/.workbuddy/clipboard-images/"
     "clipboard-2026-11-30T14-39-26-454Z-cd07dda7.png"
 )
+FIXTURES = os.path.join(ROOT, "tests", "fixtures")
+NEW_PREP = os.path.join(FIXTURES, "expedition_prep_new_layout.jpg")
+DEEPSEA_PREP = os.path.join(FIXTURES, "expedition_prep_deepsea.jpg")
+FINAL_SETTLE = os.path.join(FIXTURES, "expedition_settle_reward.jpg")
+BONUS_CARDS = os.path.join(FIXTURES, "expedition_bonus_cards.jpg")
+BEST_OUTPUT = os.path.join(FIXTURES, "expedition_best_output.jpg")
+BOSS_ONLY = os.path.join(FIXTURES, "expedition_prep_boss_only.jpg")
 SETTLE = os.path.join(ROOT, "screenshots", "expedition_minion_success_settle.png")
 BUSY = os.path.join(ROOT, "screenshots", "expedition_dialog_busy.png")
 LOCKED = os.path.join(ROOT, "screenshots", "expedition_dialog_boss_locked.png")
@@ -99,6 +106,80 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertEqual(len(info["boss"]), 1, "上方 BOSS 血条")
         self.assertLess(info["boss"][0][2], 0.55 * img.shape[0])
         self.assertGreater(info["minions"][0][2], 0.55 * img.shape[0])
+
+    def test_hp_ratio_normalizes_reversed_and_partial_hp(self):
+        """OCR 倒置 %001 与非满血 85.04% 都应识别为血条。"""
+        import game_bot
+        ratio = game_bot.GameBot._expedition_hp_ratio
+        self.assertEqual(ratio("100%"), 100.0)
+        self.assertEqual(ratio("%001"), 100.0)
+        self.assertEqual(ratio("85.04%"), 85.04)
+        self.assertEqual(ratio("100％"), 100.0)
+        self.assertIsNone(ratio("成就"))
+        self.assertIsNone(ratio("1809/30"))
+
+    def test_new_layout_prep_detects_both_minions(self):
+        """新版布局小怪血条 y≈524（旧版 633）：倒置与非满血都要识别。"""
+        if not os.path.exists(NEW_PREP):
+            self.skipTest("缺少新版布局战斗页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        img = _imread(NEW_PREP)
+        texts = bot._ocr_text_boxes(img, min_score=0.5)
+        info = bot.expedition_battle_info(img, texts)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["phase"], "prep")
+        minions = info["minions"]
+        self.assertEqual(len(minions), 2, "左 %001 与右 85.04% 都是可点小怪")
+        self.assertTrue(any(t[0] == "%001" for t in minions))
+        self.assertTrue(any(t[0] == "85.04%" for t in minions))
+        for t in minions:
+            self.assertGreater(t[2], 0.48 * img.shape[0], "小怪在 0.48h 以下")
+            self.assertLess(t[2], 0.55 * img.shape[0], "旧 0.55h 阈值会漏掉")
+        self.assertEqual(len(info["boss"]), 1, "BOSS y≈349 应单独归到 boss")
+
+    def test_new_layout_clicks_minion_body_not_health_bar(self):
+        """血条 y≈524 时减 100 点身体 y≈424，不是压在血条上。"""
+        bot = _bot()
+        info = {
+            "phase": "prep",
+            "img": np.zeros((1010, 542, 3), dtype=np.uint8),
+            "minions": [("%001", 151, 524, 0.65), ("85.04%", 391, 525, 0.82)],
+            "boss": [("100%", 272, 349, 0.76)],
+        }
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(len(bot.clicks), 1)
+        x, y = bot.clicks[0]
+        self.assertEqual(x, 739 + 151)
+        self.assertAlmostEqual(y, 271 + 424, delta=3)
+        self.assertNotAlmostEqual(y, 271 + 533, delta=3, msg="不得点旧槽位的血条位置")
+        self.assertIn("expedition.minion", bot._branch_log_state)
+
+    def test_deepsea_center_hp_is_minion_not_boss(self):
+        """深海遗迹单怪居中 x≈270/y463，不能当成 BOSS（会点空）。"""
+        if not os.path.exists(DEEPSEA_PREP):
+            self.skipTest("缺少深海遗迹战斗页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        img = _imread(DEEPSEA_PREP)
+        texts = bot._ocr_text_boxes(img, min_score=0.5)
+        info = bot.expedition_battle_info(img, texts)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["phase"], "prep")
+        self.assertEqual(len(info["minions"]), 1, "居中血条是剩下的那只小怪")
+        self.assertAlmostEqual(info["minions"][0][1], 270, delta=20)
+        self.assertAlmostEqual(info["minions"][0][2], 463, delta=20)
+        self.assertEqual(info["boss"], [], "深海无独立 BOSS 血条")
+        self.assertTrue(info["defeated"], "另一只应显示已击败")
+        merged = bot._merge_expedition_minion_targets(
+            info["minions"], info["defeated"], img
+        )
+        self.assertEqual(len(merged), 1, "有 OCR 目标时不得再补写死左右槽位")
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(len(bot.clicks), 1)
+        x, y = bot.clicks[0]
+        self.assertAlmostEqual(x, 739 + 270, delta=20)
+        self.assertAlmostEqual(y, 271 + 363, delta=20)
 
     def test_dialog_screenshot_detects_start_challenge(self):
         if not os.path.exists(DIALOG):
@@ -363,6 +444,148 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertTrue(bot.clicks, "应点击关闭结算层")
         self.assertIn("expedition.settlement", bot._branch_log_state)
         self.assertNotIn("expedition.prep.wait", bot._branch_log_state)
+
+    def test_final_settlement_clicks_return_not_title(self):
+        """挑战成功结算页点「返回」按钮，不是点不可点的标题文字。"""
+        bot = _bot()
+        info = {
+            "phase": "settlement",
+            "continue": None,
+            "title": ("挑战成功", 269, 175, 0.69),
+            "return": ("返回", 270, 895, 0.67),
+        }
+        self.assertTrue(bot.run_expedition_battle_step(info, tag="征途"))
+        self.assertEqual(bot.clicks, [(739 + 270, 271 + 895)])
+        self.assertNotIn((739 + 269, 271 + 175), bot.clicks)
+
+    def test_final_settlement_screenshot_detects_return(self):
+        """真实结算页（奖励总览 tab + 返回按钮）能被识别并取到返回坐标。"""
+        if not os.path.exists(FINAL_SETTLE):
+            self.skipTest("缺少挑战成功结算页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        img = _imread(FINAL_SETTLE)
+        info = bot.expedition_battle_info(img)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["phase"], "settlement")
+        self.assertIsNotNone(info.get("return"), "应识别「返回」按钮")
+        self.assertGreater(info["return"][2], 0.7 * img.shape[0])
+        bot.run_expedition_battle_step(info, tag="征途")
+        self.assertEqual(len(bot.clicks), 1)
+        self.assertAlmostEqual(bot.clicks[0][1], 271 + 895, delta=20)
+
+    def test_bonus_cards_screenshot_detected_and_clicked(self):
+        """每天前几次的「惊喜奖励」翻牌页必须识别并点卡片空白处。"""
+        if not os.path.exists(BONUS_CARDS):
+            self.skipTest("缺少惊喜奖励翻牌页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        img = _imread(BONUS_CARDS)
+        info = bot.expedition_battle_info(img)
+        self.assertIsNotNone(info, "翻牌页不得判成 None（否则会走大厅上滑）")
+        self.assertEqual(info["phase"], "bonus_cards")
+        self.assertTrue(info.get("count"), "应读到本周剩余翻牌次数")
+        self.assertTrue(bot.run_expedition_battle_step(info, tag="征途"))
+        self.assertEqual(len(bot.clicks), 1)
+        x, y = bot.clicks[0]
+        h, w = img.shape[:2]
+        self.assertAlmostEqual(x - 739, 0.30 * w, delta=5)
+        self.assertAlmostEqual(y - 271, 0.445 * h, delta=5)
+        self.assertIn("expedition.bonus", bot._branch_log_state)
+
+    def test_best_output_screenshot_clicks_continue(self):
+        """个人结算页（最佳输出）应点「点击空白处继续」。"""
+        if not os.path.exists(BEST_OUTPUT):
+            self.skipTest("缺少最佳输出结算页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        img = _imread(BEST_OUTPUT)
+        info = bot.expedition_battle_info(img)
+        self.assertEqual(info["phase"], "settlement")
+        self.assertIsNotNone(info.get("continue"), "应读到点击空白处继续")
+        bot.run_expedition_battle_step(info, tag="征途")
+        self.assertEqual(len(bot.clicks), 1)
+        self.assertAlmostEqual(bot.clicks[0][1] - 271, 983, delta=20)
+
+    def test_bonus_phase_not_confused_with_battle_prep(self):
+        """翻牌判据不得抢走战斗准备页（无惊喜奖励/翻牌次数）。"""
+        bot = _bot()
+        texts = [
+            ("剩余挑战时间 21:42", 141, 81, 0.84),
+            ("首领血量 100%", 272, 105, 0.85),
+            ("100%", 152, 633, 0.8),
+            ("100%", 392, 633, 0.8),
+            ("100%", 273, 457, 0.9),
+        ]
+        info = bot.expedition_battle_info(
+            np.zeros((1010, 542, 3), dtype=np.uint8), texts
+        )
+        self.assertEqual(info["phase"], "prep")
+        self.assertEqual(len(info["minions"]), 2)
+
+    def test_title_template_maps_to_g_tier(self):
+        """标题模板名应能反查档位（战斗页据此识别纯 BOSS 副本）。"""
+        import game_bot
+        self.assertEqual(game_bot.zhentu_g_for_title("zhentu-title-beast.png"), "G1")
+        self.assertEqual(game_bot.zhentu_g_for_title("zhentu-title-deep-a.png"), "G3")
+        self.assertEqual(game_bot.zhentu_g_for_title("zhentu-title-deep-b.png"), "G3")
+        self.assertIsNone(game_bot.zhentu_g_for_title("not-exist.png"))
+        self.assertIn("G1", game_bot.ZHENTU_G_NO_MINIONS)
+
+    def test_boss_only_tier_skips_slot_fallback(self):
+        """纯 BOSS 副本（G1）不得盲点小怪槽位，应直接试首领。"""
+        bot = _bot()
+        bot.zhentu_current_g = "G1"
+        bot._expedition_boss_try_ts = 0.0
+        info = {
+            "phase": "prep",
+            "img": np.zeros((1010, 542, 3), dtype=np.uint8),
+            "minions": [],
+            "defeated": [],
+            "boss": [("100%", 272, 475, 0.71)],
+        }
+        self.assertTrue(bot.run_expedition_battle_step(info, tag="征途"))
+        self.assertEqual(bot.clicks, [(739 + 272, 271 + 435)])
+        self.assertIn("expedition.boss.try", bot._branch_log_state)
+        self.assertNotIn("expedition.minion", bot._branch_log_state)
+
+    def test_non_boss_only_tier_keeps_slot_fallback(self):
+        """非纯 BOSS 档位（血条被皮肤遮挡）仍须保留槽位兜底。"""
+        bot = _bot()
+        bot.zhentu_current_g = None
+        info = {
+            "phase": "prep",
+            "img": np.zeros((1010, 542, 3), dtype=np.uint8),
+            "minions": [],
+            "defeated": [],
+            "boss": [("100%", 273, 457, 0.9)],
+        }
+        self.assertTrue(bot.run_expedition_battle_step(info))
+        self.assertEqual(len(bot.clicks), 1)
+        self.assertLess(bot.clicks[0][0] - 739, 542 // 2, "应盲点左侧槽")
+        self.assertIn("expedition.minion", bot._branch_log_state)
+
+    def test_boss_only_screenshot_tries_boss(self):
+        """G1 真实战斗页：识别 BOSS 且不补小怪槽位。"""
+        if not os.path.exists(BOSS_ONLY):
+            self.skipTest("缺少 G1 纯 BOSS 战斗页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        bot.zhentu_current_g = "G1"
+        bot._expedition_boss_try_ts = 0.0
+        img = _imread(BOSS_ONLY)
+        info = bot.expedition_battle_info(img)
+        self.assertEqual(info["phase"], "prep")
+        self.assertEqual(info["minions"], [], "G1 没有小怪")
+        self.assertEqual(len(info["boss"]), 1)
+        merged = bot._merge_expedition_minion_targets(
+            info["minions"], info["defeated"], img
+        )
+        self.assertEqual(merged, [], "纯 BOSS 档位不得补槽位")
+        bot.run_expedition_battle_step(info, tag="征途")
+        self.assertEqual(len(bot.clicks), 1)
+        self.assertAlmostEqual(bot.clicks[0][0] - 739, 272, delta=20)
+        self.assertAlmostEqual(bot.clicks[0][1] - 271, 435, delta=20)
 
     def test_settlement_phase_clicks_continue_text(self):
         bot = _bot()

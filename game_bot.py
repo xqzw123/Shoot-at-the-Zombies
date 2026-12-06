@@ -309,6 +309,18 @@ ZHENTU_G_MAP = {
     "G4": ("zhentu-title-mist.png",),                           # 雾隐秘坛
 }
 
+# 纯 BOSS 副本（进去后没有小怪，直接打首领）：槽位兜底会空点，
+# 必须跳过小怪链路直接试首领。G1 巨兽巢穴实测确认（2026-12-06 用户截图）。
+ZHENTU_G_NO_MINIONS = ("G1",)
+
+
+def zhentu_g_for_title(template_name):
+    """标题模板名 → 所属档位（如 zhentu-title-beast.png → G1）；未知返回 None。"""
+    for g, names in ZHENTU_G_MAP.items():
+        if template_name in names:
+            return g
+    return None
+
 
 # 征途队伍等待上限（秒）：其它模式沿用 60 秒，征途放宽到 3 分钟。
 ZHENTU_TEAM_WAIT_SECONDS = 180
@@ -435,6 +447,8 @@ class GameBot:
         # 不再跑房间判定/入口链路，避免按钮状态短暂落空时误去大厅上滑刷卡片。
         self.zhentu_ready_waiting = False
         self.zhentu_ready_wait_logged = False
+        # 当前所在档位（房间标题校验命中时更新）；纯 BOSS 副本据此跳过小怪兜底。
+        self.zhentu_current_g = None
         # 征途副本过滤：只接受勾选的 Gx；默认全选（与旧行为一致）。
         raw_gs = zhentu_allowed_gs if zhentu_allowed_gs else list(ZHENTU_G_ORDER)
         self.zhentu_allowed_gs = [g for g in ZHENTU_G_ORDER if g in set(raw_gs)]
@@ -2690,6 +2704,27 @@ class GameBot:
             "hall": hall, "lock": lock, "title": title,
         }
 
+    @staticmethod
+    def _expedition_hp_ratio(text):
+        """OCR 血条文本 → 百分比数值；非血条文本返回 None。
+
+        OCR 会把 `100%` 左右读反成 `%001`，也会读出 `85.04%` 这类
+        非满血条。点小怪只需要知道「这是血条」，数值仅用于日志。
+        """
+        s = (text or "").replace("％", "%").strip()
+        if "%" not in s:
+            return None
+        digits = "".join(ch for ch in s if ch.isdigit() or ch == ".")
+        if not digits or digits in (".", ".."):
+            return None
+        if s.startswith("%"):
+            digits = digits[::-1]  # `%001` → `100`
+        try:
+            value = float(digits)
+        except ValueError:
+            return None
+        return value if 0 <= value <= 100 else None
+
     def expedition_battle_info(self, img=None, texts=None):
         """识别远征战斗准备页 / 怪物强化弹窗。
 
@@ -2714,18 +2749,42 @@ class GameBot:
         if texts is None:
             texts = self._ocr_text_boxes(img, min_score=0.5)
         h, _ = img.shape[:2]
+        # 每天前几次征途结束会先出「惊喜奖励」翻牌页，必须点卡片空白处才继续；
+        # 它没有「挑战成功/点击空白处继续」，不单独判会落到 None → 走大厅导航乱上滑。
+        bonus_title = next((t for t in texts if "惊喜奖励" in t[0]), None)
+        bonus_count = next((t for t in texts if "翻牌次数" in t[0]), None)
+        bonus_over = next((t for t in texts if "已结束" in t[0]), None)
+        if bonus_title or (bonus_count and bonus_over):
+            return {
+                "img": img,
+                "phase": "bonus_cards",
+                "title": bonus_title,
+                "count": bonus_count,
+            }
         # 小怪结算层盖在准备页 HUD 上：顶部「剩余时间/首领血量」仍在，
         # 若不先识别会落入 prep 空等小怪血条（双人打不过清完小怪后卡死）。
         settle_continue = next(
             (t for t in texts if "空白" in t[0] and "继续" in t[0]), None
         )
         settle_title = next((t for t in texts if "挑战成功" in t[0]), None)
-        if settle_continue or settle_title:
+        # OCR 可能漏读标题（动画/横幅遮挡）；结算页 tab 是独有特征，补判据。
+        settle_reward = next(
+            (t for t in texts
+             if "奖励总览" in t[0] or "伤害统计" in t[0] or "恭喜获得" in t[0]),
+            None,
+        )
+        if settle_continue or settle_title or settle_reward:
             return {
                 "img": img,
                 "phase": "settlement",
                 "continue": settle_continue,
                 "title": settle_title,
+                # 真正的关闭入口：「返回」按钮；标题文字点了页面不会关。
+                "return": next(
+                    (t for t in texts
+                     if t[0].strip() == "返回" and t[2] > 0.7 * h),
+                    None,
+                ),
             }
         busy = next(
             (t for t in texts if "关卡" in t[0] and "挑战中" in t[0]), None
@@ -2767,21 +2826,36 @@ class GameBot:
             }
         if not timer or not top_hp:
             return None
-        # BOSS 血条在上（客户区 y≈457），小怪在下（y≈633）；按位置区分，
-        # 不再用 find_expedition_health_100s() 的"只有一个就点"碰运气。
+        # 血条分区以 x 为主，不能只按 y：深海遗迹的小怪血条居中
+        # (x≈270/y463)，和标准布局 BOSS (x≈271/y457) 几乎同高。
+        #   标准布局：小怪在左右两侧 x≈151/391，BOSS 居中 x≈271；
+        #   深海遗迹：单只小怪居中 x≈270，另一只「已击败」，无独立 BOSS 血条。
+        # 文本不要求精确 100%：OCR 会把 100% 读成 %001，战斗中也会是 85.04%。
         fulls = [
             t for t in texts
-            if t[0].replace("％", "%").strip() == "100%"
-            and 0.4 * h < t[2] < 0.8 * h
+            if self._expedition_hp_ratio(t[0]) is not None
+            and 0.3 * h < t[2] < 0.8 * h
         ]
-        minions = sorted(
-            [t for t in fulls if t[2] > 0.55 * h], key=lambda t: -t[2]
-        )
-        boss = [t for t in fulls if t[2] <= 0.55 * h]
         defeated = [
             t for t in texts
-            if "击败" in t[0] and 0.55 * h < t[2] < 0.75 * h
+            if "击败" in t[0] and 0.48 * h < t[2] < 0.8 * h
         ]
+        w = img.shape[1]
+        side = [t for t in fulls if abs(t[1] - w / 2) > 80]
+        center = [t for t in fulls if abs(t[1] - w / 2) <= 80]
+        if side:
+            # 左右血条一定是小怪，居中那条是 BOSS（标准布局）。
+            minions = sorted(side, key=lambda t: -t[2])
+            boss = center
+        elif center and len(defeated) == 1 and any(
+            abs(d[1] - center[0][1]) < 80 for d in defeated
+        ):
+            # 深海单怪：居中血条与「已击败」同 x，是还活着的那只小怪。
+            minions = center
+            boss = []
+        else:
+            minions = []
+            boss = center
         # 血条掉到非 100% 时 fulls 为空，但仍是战斗页；必须继续返回 prep，
         # 否则会被队伍标签模板兜底判成房间，在战斗中误点准备/开始游戏。
         return {
@@ -2812,10 +2886,20 @@ class GameBot:
         return [("slot", int(0.28 * w), y, 0.0), ("slot", int(0.72 * w), y, 0.0)]
 
     def _merge_expedition_minion_targets(self, minions, defeated, img=None):
-        """OCR 满血条优先；未双击败时补齐缺失侧的固定槽位。"""
+        """OCR 血条优先；只有完全读不到血条时才用固定槽位兜底。
+
+        深海遗迹单怪是居中坐标，若拿到 OCR 目标还补左右槽位，
+        下一轮「换另一侧」会点到写死的血条位置（x≈151/391,y≈533）。
+        """
         targets = list(minions or [])
         dead = list(defeated or [])
         if len(dead) >= 2:
+            return targets
+        if targets:
+            return targets
+        # 纯 BOSS 副本（如 G1 巨兽巢穴）画面里没有小怪，盲点左右槽位只会空点；
+        # 返回空列表让下游直接走「冷却后试首领」。
+        if getattr(self, "zhentu_current_g", None) in ZHENTU_G_NO_MINIONS:
             return targets
         for slot in self._expedition_slot_minions(img):
             if any(abs(m[1] - slot[1]) < 80 for m in targets):
@@ -2843,8 +2927,27 @@ class GameBot:
         返回 True 表示本轮已处理，主循环 continue；任何情况下都不回退到
         「回基地 → 历练大厅 → 上滑找挑战按钮」的导航链（那会在弹窗上空滑）。
         """
+        if info.get("phase") == "bonus_cards":
+            # 翻牌页：点第一张卡片的空白处（名字下方、道具上方那一片）。
+            # 坐标按 542x1010 实测的卡片布局取比例，换分辨率时跟随缩放。
+            img = info.get("img")
+            h, w = (img.shape[:2] if img is not None else (1010, 542))
+            pos = self._client_xy(int(0.30 * w), int(0.445 * h))
+            if pos:
+                self.click(*pos)
+                self._log_throttled(
+                    "expedition.bonus",
+                    f"[{tag}] 点击「惊喜奖励」卡片空白处",
+                )
+                time.sleep(0.3)
+            return True
+
         if info.get("phase") == "settlement":
-            anchor = info.get("continue") or info.get("title")
+            # 「挑战成功」标题不可点；结算页真正的关闭入口是「返回」按钮。
+            # 没有返回按钮的结算层才退回「点击空白处继续」或点标题兜底。
+            anchor = (
+                info.get("return") or info.get("continue") or info.get("title")
+            )
             if anchor:
                 pos = self._client_xy(anchor[1], anchor[2])
             else:
@@ -2915,7 +3018,7 @@ class GameBot:
             if pos:
                 self._expedition_last_minion_x = t[1]
                 self.click(*pos)
-                kind = "OCR 100%" if t[0] == "100%" else "槽位兜底"
+                kind = f"OCR 血条 {t[0]}" if t[0] != "slot" else "槽位兜底"
                 self._log_throttled(
                     "expedition.minion",
                     f"[{tag}] 先点小怪调整 ({kind} @ {int(t[1])},{int(t[2])})",
@@ -3023,7 +3126,7 @@ class GameBot:
             return (self.game_window[0] + best[1], self.game_window[1] + best[2])
         return (best[1], best[2])
 
-    def reset_to_home_on_start(self, max_steps=8):
+    def reset_to_home_on_start(self, max_steps=8, require_base_home=False):
         """启动归位：一路点左下角返回箭头回到基地主页，再走模式流程。
 
         仅在脚本启动时调用一次；运行中仍由各模式自己的状态机接管，
@@ -3031,7 +3134,15 @@ class GameBot:
 
         征途/远征房间也有左下角返回箭头，点它会弹「离开队伍」确认框；
         启动时遇到就点「确定」继续退出（重新启动本就意味着重新开始）。
+
+        require_base_home=True（仅征途）：主线卡关首页也没有返回箭头，
+        若按「无返回=基地主页」收尾，征途会把首页的「开始游戏」误判为房主，
+        再把组队大厅固定坐标(488,918)点到首页右下角「征途」入口。
+        实测首页 battle-1=0.97+/start-game=0.93+，真正基地主页分别仅
+        0.26/0.29，故无返回时若首页判据命中，先点底部「基地」TAB 回主页。
+        其它模式保持原行为，不多点一次。
         """
+        base_tab_clicked = False
         for step in range(max_steps):
             if not self.running:
                 return False
@@ -3046,6 +3157,29 @@ class GameBot:
                     continue
             pos = self.find_back_button(img)
             if not pos:
+                # 征途专用：无返回箭头不代表一定在基地主页。主线卡关首页
+                # 同样无返回，但底部「战斗」TAB 高亮 + 「开始游戏」可见。
+                # 此时必须先点底部「基地」TAB，否则征途主循环会在首页
+                # 误判房主 → 重加固定坐标(488,918)点到右下角征途入口。
+                # 只点一次：点击后若仍判不出，按原逻辑收尾，避免死循环。
+                if require_base_home and not base_tab_clicked:
+                    at_home_page = (
+                        self.find_template("battle-1.png", 0.85)
+                        and self.find_template("start-game-button.png", 0.85)
+                    )
+                    if at_home_page:
+                        base_pos = None
+                        for name in ("base.png", "base-2.png"):
+                            p = self.find_template(name)
+                            if p and self.game_window and p[1] - self.game_window[1] > 880:
+                                base_pos = p
+                                break
+                        if base_pos:
+                            print("[归位] 识别到主线卡关首页，先点底部「基地」TAB")
+                            self.click(*base_pos)
+                            base_tab_clicked = True
+                            self._wait_render(0.6)
+                            continue
                 if step == 0:
                     print("[归位] 无返回按钮，已在基地主页，直接进入模式流程")
                 else:
@@ -3460,6 +3594,8 @@ class GameBot:
                     return False
                 for name in titles:
                     if self.find_template(name, 0.85):
+                        # 记录命中的档位：战斗页据此判断是否纯 BOSS 副本。
+                        self.zhentu_current_g = zhentu_g_for_title(name)
                         return True
                 if attempt < retries - 1:
                     self._wait_render(interval)
@@ -4693,7 +4829,9 @@ class GameBot:
         # 启动通用归位：不管用户停在哪个界面开启哪种模式，先一路点左下角
         # 返回箭头回到「无返回按钮」的基地主页，再走各模式原有导航流程。
         # 解决各模式启动场景覆盖不全、从中间页启动时流程走不下去的问题。
-        self.reset_to_home_on_start()
+        # 征途必须从真正的基地主页起步：主线卡关首页也无返回箭头，
+        # 不先回基地会被误判为房间，点 (488,918) 时落到右下角征途入口。
+        self.reset_to_home_on_start(require_base_home=(self.mode == 6))
 
         # timestamp = time.time()
         while self.running:
@@ -5146,6 +5284,15 @@ class GameBot:
                 if battle:
                     self.run_expedition_battle_step(battle, tag="征途")
                     continue
+
+                # 战斗/结算判据落空时留现场：记录 OCR 文本（10 秒节流），
+                # 否则结算页漏识别时只有「未识别当前页面」刷屏，拿不到证据。
+                if battle_texts:
+                    self._log_throttled(
+                        "zhentu.battle.miss",
+                        "[征途诊断] 战斗判据落空 OCR: "
+                        + " | ".join(t[0] for t in battle_texts[:10]),
+                    )
 
                 # 已准备后的等待阶段：只安静等待，不再跑任何房间判定/入口链路。
                 # 之前点完准备立刻回主循环重新判定，任一帧按钮状态落空就会误判

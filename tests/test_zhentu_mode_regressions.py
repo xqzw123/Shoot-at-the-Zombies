@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FIXTURES = os.path.join(ROOT, "tests", "fixtures")
 GAME_BOT_PATH = os.path.join(ROOT, "game_bot.py")
 
 
@@ -46,6 +47,14 @@ def _bind_method(method_name: str):
     src = _method_source("GameBot", method_name)
     wrapped = "class _Stub:\n" + textwrap.indent(src, "    ")
     ns = {"time": time, "os": os}
+    # 方法依赖的模块级常量/函数要一并注入，否则单独 exec 时 NameError。
+    try:
+        import game_bot as _gb
+        ns["ZHENTU_G_MAP"] = _gb.ZHENTU_G_MAP
+        ns["ZHENTU_G_NO_MINIONS"] = _gb.ZHENTU_G_NO_MINIONS
+        ns["zhentu_g_for_title"] = _gb.zhentu_g_for_title
+    except Exception:
+        pass
     exec(compile(wrapped, GAME_BOT_PATH, "exec"), ns)
     stub = ns["_Stub"]()
     stub.running = True  # 真实实例默认运行状态
@@ -556,9 +565,9 @@ class TestZhentuRoomTitleWhitelist(unittest.TestCase):
         if cv2 is None:
             self.skipTest("opencv 不可用")
         lab = cv2.imread(os.path.join(ROOT, "templates", "zhentu-title-lab.png"))
-        room = cv2.imread(os.path.join(ROOT, "screenshots", "zhentu_room_lab.jpg"))
+        room = cv2.imread(os.path.join(FIXTURES, "zhentu_room_lab.jpg"))
         self.assertIsNotNone(lab, "缺少 templates/zhentu-title-lab.png")
-        self.assertIsNotNone(room, "缺少 screenshots/zhentu_room_lab.jpg")
+        self.assertIsNotNone(room, "缺少 tests/fixtures/zhentu_room_lab.jpg")
         h, w = lab.shape[:2]
         self.assertLess(h, 80, "G2 标题模板过高(%dpx)，可能混入了限时时长条" % h)
         self.assertGreater(w, 100, "G2 标题模板过窄(%dpx)，可能没裁全文字" % w)
@@ -566,7 +575,7 @@ class TestZhentuRoomTitleWhitelist(unittest.TestCase):
             cv2.matchTemplate(im, t, cv2.TM_CCOEFF_NORMED))[1])
         # G2 两张房间图：房主态(开始游戏) + 非房主态(准备)，都必须命中
         for shot in ("zhentu_room_lab.jpg", "zhentu_nav_two_swipes.png"):
-            img = cv2.imread(os.path.join(ROOT, "screenshots", shot))
+            img = cv2.imread(os.path.join(FIXTURES, shot))
             self.assertIsNotNone(img, "缺少 G2 房间截图 %s" % shot)
             self.assertGreaterEqual(score(img, lab), 0.85,
                                     "%s 未命中冰封实验室标题" % shot)

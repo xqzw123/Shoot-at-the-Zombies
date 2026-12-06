@@ -111,19 +111,58 @@ class TestStartupResetRegressions(unittest.TestCase):
         bot.click_template.assert_called_once_with("zhentu-leave-sure.png")
 
     def test_reset_called_before_mode_loop(self):
-        """归位必须在主循环 while 之前调用一次，且只此一次。"""
+        """归位必须在主循环 while 之前调用一次，且征途要求回真基地主页。"""
         src = _method_source("main_loop")
-        reset_pos = src.find("self.reset_to_home_on_start()")
+        reset_pos = src.find("self.reset_to_home_on_start(")
         while_pos = src.find("while self.running")
         self.assertGreater(reset_pos, 0)
         self.assertLess(reset_pos, while_pos, "归位应在主循环之前")
-        self.assertEqual(src.count("self.reset_to_home_on_start()"), 1)
+        self.assertEqual(src.count("self.reset_to_home_on_start("), 1)
+        self.assertIn("require_base_home=(self.mode == 6)", src)
 
     def test_reset_has_step_cap(self):
         """归位必须有最大次数上限，防止死循环点同一个返回箭头。"""
         src = _method_source("reset_to_home_on_start")
         self.assertIn("max_steps", src)
         self.assertIn("range(max_steps)", src)
+
+    def test_zhentu_home_page_clicks_base_tab(self):
+        """征途从主线卡关首页启动：无返回但首页判据命中 → 先点底部基地TAB。"""
+        bot, fn = _bind_method("reset_to_home_on_start")
+        bot.game_window = (1001, 211, 542, 1010)
+        bot.take_screenshot = mock.Mock(return_value=object())
+        bot.find_back_button = mock.Mock(return_value=None)
+        # find_template 返回绝对屏幕坐标；基地TAB客户区(345,965) → 绝对(1346,1176)
+        found = {
+            "battle-1.png": (1274, 1174),
+            "start-game-button.png": (1273, 1036),
+            "base.png": (1346, 1176),
+        }
+        bot.find_template = mock.Mock(
+            side_effect=lambda name, threshold=0.8: found.get(name))
+        bot.click = mock.Mock()
+        bot._wait_render = mock.Mock()
+        self.assertTrue(fn(require_base_home=True))
+        bot.click.assert_called_once_with(1346, 1176)
+        # 点完基地后重新检视一帧，再按原逻辑收尾
+        self.assertEqual(bot.find_back_button.call_count, 2)
+
+    def test_real_base_page_does_not_click_base_tab(self):
+        """真正基地主页不命中首页判据 → 不额外点基地TAB。"""
+        bot, fn = _bind_method("reset_to_home_on_start")
+        bot.game_window = (1001, 211, 542, 1010)
+        bot.take_screenshot = mock.Mock(return_value=object())
+        bot.find_back_button = mock.Mock(return_value=None)
+        bot.find_template = mock.Mock(return_value=None)
+        bot.click = mock.Mock()
+        self.assertTrue(fn(require_base_home=True))
+        bot.click.assert_not_called()
+
+    def test_other_modes_keep_original_reset(self):
+        """非征途模式不传 require_base_home → 首页也不会多点一次基地TAB。"""
+        src = _method_source("reset_to_home_on_start")
+        self.assertIn("require_base_home=False", src)
+        self.assertIn("if require_base_home and not base_tab_clicked", src)
 
 
 if __name__ == "__main__":
