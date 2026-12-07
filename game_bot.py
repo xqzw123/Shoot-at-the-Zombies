@@ -1404,6 +1404,8 @@ class GameBot:
     PICK_ONE_FLIP_WAIT = 2.0        # 3选1 等三张翻牌的总时长上限(秒)；正常≈0.6s，留足翻牌动画慢的余量
     PICK_ONE_FLIP_INTERVAL = 0.2    # 未凑齐 3 张时的抓帧间隔(秒)
     PICK_ONE_FRAME_BUDGET = 0.15    # 单帧截图+识别耗时预算(实测≈0.11s)，用于卡住总时长
+    # 同 phase / 同族多模板：得分达到此值即早停，避免继续穷举
+    SKILL_MATCH_EARLY_STOP = 0.92
 
     def _match_templates_in_roi(self, img, cx, cy, templates, threshold=0.65,
                                 scale=None, half_w=65, half_h=80, min_tpl_side=0):
@@ -1424,6 +1426,7 @@ class GameBot:
         if roi.size == 0:
             return 0.0
         best = 0.0
+        early = self.SKILL_MATCH_EARLY_STOP
         for name in templates:
             if not name:
                 continue
@@ -1451,6 +1454,8 @@ class GameBot:
             score = float(cv2.minMaxLoc(res)[1])
             if score > best:
                 best = score
+                if best >= early:
+                    break
         return best if best >= threshold else 0.0
 
     def _need_skill_ocr(self):
@@ -1699,32 +1704,55 @@ class GameBot:
         同族非偏好衍生仍保留该大类优先级（derivative_rank=3），不会掉到后面大类之后。
         开启「排除元素弹药」时，枪械族且 OCR 含该名的卡直接剔除。
 
+        性能：Phase1 只扫优先技能；未识别才 Phase2 扫 SKILL_LIST。
+        同 phase 内得分 ≥ SKILL_MATCH_EARLY_STOP 则早停。
+
         use_ocr: None=按配置自动；翻牌等待帧传 False，最终决策帧传 True。
         do_capture: 仅最终决策时 True，避免每帧存图。
         use_derivative_name: 读卡顶标题栏的衍生技能名（3选1/4选2 均可；ROI 按布局传）。
         derivative_roi: 可选 (half_w, top, bottom)，4选2 等小卡用更紧的标题栏。
         """
-        groups, group_names = [], []
+        # 两段匹配：Phase1 只扫优先技能；未识别才 Phase2 扫全量 SKILL_LIST。
+        # rank 语义不变：优先列表下标在前，随后才是 SKILL_LIST。
+        prio_groups, prio_names = [], []
         for templates in self.priority_skills:
             if templates:
-                groups.append(templates)
-                group_names.append(self._skill_name_of(templates))
-        for skill in SKILL_LIST:
-            groups.append(skill["template"])
-            group_names.append(skill["name"])
+                prio_groups.append(templates)
+                prio_names.append(self._skill_name_of(templates))
+        full_groups = [skill["template"] for skill in SKILL_LIST]
+        full_names = [skill["name"] for skill in SKILL_LIST]
+        # OCR 反查大类用的完整名字表（与旧 groups 顺序一致）
+        group_names = prio_names + full_names
+        n_prio = len(prio_groups)
+        early = self.SKILL_MATCH_EARLY_STOP
 
         need_ocr = self._need_skill_ocr() if use_ocr is None else bool(use_ocr)
         slot_rank, detail, excluded = [], [], []
         half_w, half_h = roi_half if roi_half else (95, 115)
-        for slot, (cx, cy) in enumerate(client_centers):
+
+        def _best_in_phase(groups, names, rank_base):
+            """在一组大类里取最佳分；得分达 early-stop 则不再扫后续大类。"""
             rank, score, best_name = 999, 0.0, "未识别"
-            for prio_idx, templates in enumerate(groups):
+            for i, templates in enumerate(groups):
                 s = self._match_templates_in_roi(
                     img, cx, cy, templates, scale=scale,
                     half_w=half_w, half_h=half_h, min_tpl_side=min_tpl_side,
                 )
                 if s > score:
-                    rank, score, best_name = prio_idx, s, group_names[prio_idx]
+                    rank, score, best_name = rank_base + i, s, names[i]
+                    if score >= early:
+                        break
+            return rank, score, best_name
+
+        for slot, (cx, cy) in enumerate(client_centers):
+            rank, score, best_name = 999, 0.0, "未识别"
+            if prio_groups:
+                rank, score, best_name = _best_in_phase(
+                    prio_groups, prio_names, 0)
+            # Phase1 无命中（阈值下返回 0 → rank 仍 999）才扫全量
+            if rank >= 999 and full_groups:
+                rank, score, best_name = _best_in_phase(
+                    full_groups, full_names, n_prio)
 
             # 卡顶标题栏是衍生技能名（伤害增幅/轰炸增伤…），优先读它；
             # 读不到再回退到图标下方的效果描述老逻辑。
@@ -4329,6 +4357,10 @@ class GameBot:
                 self.running = False
                 break
 
+            # 外层节流：放在循环顶部，continue 路径也会经过，避免空转打满 CPU。
+            # 选技能等重逻辑自身耗时远大于 0.1s，不拖慢点选。
+            time.sleep(0.1)
+
             # 确保游戏窗口被找到
             if not self.game_window and not self.find_game_window():
                 time.sleep(5)
@@ -4561,6 +4593,8 @@ class GameBot:
                         "战斗时间:",
                         round(time.time() - self.current_battle_time, 1),
                     )
+                # 无选技能弹窗时避免全速空扫全屏模板
+                time.sleep(0.05)
 
             # 深渊挑战模式 (mode=4)
             # 从首页自动导航进入深渊页，循环挑战直到次数用完。
@@ -5662,12 +5696,9 @@ class GameBotGUI:
     def run_bot(self):
         """运行游戏机器人主循环"""
         try:
-            # 运行主循环，直到达到指定次数或被停止
-            while self.bot and self.bot.running:
-                # 运行一次主循环迭代
+            # main_loop 内部 while self.running 自行节流；返回即表示已停止
+            if self.bot and self.bot.running:
                 self.bot.main_loop()
-                # 短暂休眠，避免CPU占用过高
-                time.sleep(0.1)
         except Exception as e:
             print(f"运行出错: {str(e)}")
         finally:
