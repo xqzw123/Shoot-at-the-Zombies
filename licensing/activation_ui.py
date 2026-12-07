@@ -91,12 +91,13 @@ def show_activation_dialog(parent: tk.Misc | None, reason: str | None = None) ->
 
     ttk.Button(req_buttons, text="导出请求文件", command=export_request).pack(side="left", padx=4)
 
-    ttk.Label(dialog, text="许可证 / 撤销令（粘贴或导入文件）").pack(anchor="w", **pad)
+    ttk.Label(dialog, text="许可证 / 撤销令（粘贴，或导入 .txt / .lic 文件）").pack(anchor="w", **pad)
     token_box = scrolledtext.ScrolledText(dialog, height=7)
     token_box.pack(fill="both", **pad)
 
     def import_file():
-        path = filedialog.askopenfilename(filetypes=[("许可证", "*.lic;*.txt"), ("全部", "*.*")])
+        path = filedialog.askopenfilename(
+            filetypes=[("授权文件", "*.txt;*.lic"), ("全部", "*.*")])
         if not path:
             return
         # 客户用记事本另存可能带 UTF-8 BOM 或 GBK，给明确提示而不是让 Tk 回调抛异常
@@ -111,7 +112,8 @@ def show_activation_dialog(parent: tk.Misc | None, reason: str | None = None) ->
 
     token_buttons = ttk.Frame(dialog)
     token_buttons.pack(fill="x", **pad)
-    ttk.Button(token_buttons, text="导入 .lic 文件", command=import_file).pack(side="left", padx=4)
+    ttk.Button(token_buttons, text="导入授权文件（.txt / .lic）",
+               command=import_file).pack(side="left", padx=4)
 
     status = tk.StringVar(value="")
     ttk.Label(dialog, textvariable=status, wraplength=640).pack(anchor="w", **pad)
@@ -228,7 +230,7 @@ def show_activation_dialog(parent: tk.Misc | None, reason: str | None = None) ->
 
 def _read_token_file(title: str) -> str | None:
     path = filedialog.askopenfilename(
-        title=title, filetypes=[("激活文件", "*.lic;*.txt"), ("全部", "*.*")])
+        title=title, filetypes=[("激活文件", "*.txt;*.lic"), ("全部", "*.*")])
     if not path:
         return None
     try:
@@ -246,7 +248,7 @@ def show_license_import_dialog(parent: tk.Misc) -> bool:
     dialog.geometry("560x280")
     result = {"ok": False}
     pad = {"padx": 10, "pady": 5}
-    ttk.Label(dialog, text="粘贴激活码，或导入激活文件").pack(anchor="w", **pad)
+    ttk.Label(dialog, text="粘贴激活码，或导入 .txt / .lic 激活文件").pack(anchor="w", **pad)
     token_box = scrolledtext.ScrolledText(dialog, height=8)
     token_box.pack(fill="both", expand=True, **pad)
     status = tk.StringVar(value="")
@@ -316,7 +318,7 @@ def show_revocation_dialog(parent: tk.Misc | None, on_disabled=None) -> None:
         hint = ""
     if hint:
         ttk.Label(dialog, text="当前授权：%s" % hint).pack(anchor="w", **pad)
-    ttk.Label(dialog, text="粘贴退款码，或导入退款文件").pack(anchor="w", **pad)
+    ttk.Label(dialog, text="粘贴退款码，或导入 .txt / .lic 退款文件").pack(anchor="w", **pad)
     token_box = scrolledtext.ScrolledText(dialog, height=8)
     token_box.pack(fill="both", expand=True, **pad)
     status = tk.StringVar(value="")

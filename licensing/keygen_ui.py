@@ -57,7 +57,7 @@ class KeygenWindow:
         bottom = ttk.Frame(self.root)
         bottom.pack(fill="x", **pad)
         ttk.Button(bottom, text="复制输出", command=self.copy_output).pack(side="left", padx=4)
-        ttk.Button(bottom, text="保存为 .lic", command=self.save_output).pack(side="left", padx=4)
+        ttk.Button(bottom, text="保存为 .txt", command=self.save_output).pack(side="left", padx=4)
         ttk.Button(bottom, text="刷新台账", command=self.show_ledger).pack(side="left", padx=4)
 
         self.status = tk.StringVar(value="就绪")
@@ -170,9 +170,12 @@ class KeygenWindow:
         text = self.output.get("1.0", "end").strip()
         if not text:
             return
-        path = filedialog.asksaveasfilename(defaultextension=".lic",
-                                            initialfile="license.lic",
-                                            filetypes=[("许可证", "*.lic")])
+        # 默认导出 .txt：客户用记事本/微信直接打开就能复制，客户端两种后缀都收。
+        path = filedialog.asksaveasfilename(defaultextension=".txt",
+                                            initialfile="license.txt",
+                                            filetypes=[("文本", "*.txt"),
+                                                       ("许可证", "*.lic"),
+                                                       ("全部", "*.*")])
         if path:
             try:
                 with open(path, "w", encoding="utf-8") as fh:
