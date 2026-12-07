@@ -474,8 +474,8 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertEqual(len(bot.clicks), 1)
         self.assertAlmostEqual(bot.clicks[0][1], 271 + 895, delta=20)
 
-    def test_bonus_cards_screenshot_detected_and_clicked(self):
-        """每天前几次的「惊喜奖励」翻牌页必须识别并点卡片空白处。"""
+    def test_bonus_cards_screenshot_flips_four_then_exits(self):
+        """剩余次数 > 0：按顺序点四张卡片各一次，最后点次数文字退出。"""
         if not os.path.exists(BONUS_CARDS):
             self.skipTest("缺少惊喜奖励翻牌页截图")
         bot = _bot()
@@ -485,13 +485,65 @@ class TestExpeditionBattleRegressions(unittest.TestCase):
         self.assertIsNotNone(info, "翻牌页不得判成 None（否则会走大厅上滑）")
         self.assertEqual(info["phase"], "bonus_cards")
         self.assertTrue(info.get("count"), "应读到本周剩余翻牌次数")
+        self.assertEqual(info["remain"], 1, "样本是 1/3，应解析出剩余 1 次")
         self.assertTrue(bot.run_expedition_battle_step(info, tag="征途"))
-        self.assertEqual(len(bot.clicks), 1)
-        x, y = bot.clicks[0]
         h, w = img.shape[:2]
-        self.assertAlmostEqual(x - 739, 0.30 * w, delta=5)
-        self.assertAlmostEqual(y - 271, 0.445 * h, delta=5)
+        self.assertEqual(len(bot.clicks), 5, "四张卡片 + 一次退出点击")
+        # 前四次必须落在四张不同卡片上（两行两列），顺序为左上/右上/左下/右下
+        expect = [
+            (0.3026 * w, 0.4109 * h),
+            (0.7030 * w, 0.4109 * h),
+            (0.3026 * w, 0.7257 * h),
+            (0.7030 * w, 0.7257 * h),
+        ]
+        for (x, y), (ex, ey) in zip(bot.clicks[:4], expect):
+            self.assertAlmostEqual(x - 739, ex, delta=5)
+            self.assertAlmostEqual(y - 271, ey, delta=5)
+        # 最后一次必须点在「本周剩余翻牌次数」文字上（页面底部），不是卡片
+        exit_x, exit_y = bot.clicks[4]
+        self.assertGreater(exit_y - 271, 0.85 * h, "退出点击应在底部文字行")
         self.assertIn("expedition.bonus", bot._branch_log_state)
+
+    def test_bonus_cards_zero_remain_exits_without_flipping(self):
+        """剩余次数 = 0：问号卡已翻不动，只点次数文字退出（否则会空转到卡死）。"""
+        bot = _bot()
+        h, w = 1010, 542
+        info = {
+            "phase": "bonus_cards",
+            "img": np.zeros((h, w, 3), dtype=np.uint8),
+            "count": ("本周剩余翻牌次数：", 252.5, 920.5, 0.76),
+            "remain": 0,
+        }
+        self.assertTrue(bot.run_expedition_battle_step(info, tag="征途"))
+        self.assertEqual(len(bot.clicks), 1, "次数用完不得再点卡片")
+        x, y = bot.clicks[0]
+        self.assertAlmostEqual(x - 739, 252.5, delta=5)
+        self.assertAlmostEqual(y - 271, 920.5, delta=5)
+
+    def test_bonus_remain_parsed_when_ocr_splits_line(self):
+        """OCR 把「本周剩余翻牌次数：」与「0/3」拆成两条时仍要读出次数。"""
+        parse = _bot()._bonus_remain_count
+        split = [("本周剩余翻牌次数：", 252.5, 920.5, 0.76),
+                 ("0/3", 345.0, 920.5, 0.75)]
+        self.assertEqual(parse(split, split[0]), 0)
+        joined = [("本周剩余翻牌次数：1/3", 270.5, 920.5, 0.88)]
+        self.assertEqual(parse(joined, joined[0]), 1)
+        self.assertIsNone(parse([("惊喜奖励", 269, 200, 0.8)], None))
+
+    def test_bonus_cards_zero_remain_real_screenshot(self):
+        """真实 0/3 帧：OCR 拆行也要解析出 0，且只点退出不点卡。"""
+        zero = os.path.join(FIXTURES, "expedition_bonus_cards_zero.jpg")
+        if not os.path.exists(zero):
+            self.skipTest("缺少 0/3 翻牌页截图")
+        bot = _bot()
+        bot._ocr_engine = _engine()
+        img = _imread(zero)
+        info = bot.expedition_battle_info(img)
+        self.assertEqual(info["phase"], "bonus_cards")
+        self.assertEqual(info["remain"], 0, "OCR 拆成两条时也要读出剩余 0 次")
+        bot.run_expedition_battle_step(info, tag="征途")
+        self.assertEqual(len(bot.clicks), 1, "次数用完不得再点卡片")
+        self.assertGreater(bot.clicks[0][1] - 271, 0.85 * img.shape[0])
 
     def test_best_output_screenshot_clicks_continue(self):
         """个人结算页（最佳输出）应点「点击空白处继续」。"""

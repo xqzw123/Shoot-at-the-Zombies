@@ -354,6 +354,7 @@ class GameBot:
         background_mode=False,
         match_log_enabled=False,
         debug_mode=False,
+        zhentu_diag_enabled=False,
         recruit_click_interval=0.05,
         priority_derivatives=None,
         exclude_element_ammo=False,
@@ -504,6 +505,10 @@ class GameBot:
         # 由 GUI 复选框控制，默认关闭，避免日常运行时产生大量日志。
         self.match_log_enabled = match_log_enabled
         self._match_log_state = {}      # {模板名: (状态桶, 上次打印时间)}
+        # 征途现场取证：房间/战斗判据落空时打印分数并保存现场帧。
+        # 默认关闭——每次落空都会额外截一帧并写一张 PNG（实测约 0.86MB/张），
+        # 长时间运行会堆出几百张、几百 MB。排查时在 GUI 勾选后再开。
+        self.zhentu_diag_enabled = zhentu_diag_enabled
         self.MATCH_LOG_INTERVAL = 20    # 同一模板状态不变时的最短重复间隔(秒)
         self.MATCH_LOG_NEAR = 0.28      # 低于阈值但在该范围内记为"接近阈值"(重点诊断信号)
         # 模式状态机日志节流：同一状态键 10 秒内只打印一次，避免主循环刷屏。
@@ -2725,6 +2730,31 @@ class GameBot:
             return None
         return value if 0 <= value <= 100 else None
 
+    def _bonus_remain_count(self, texts, count_box):
+        """解析「本周剩余翻牌次数：N/M」里的剩余次数 N，读不到返回 None。
+
+        OCR 常把这行拆成两条：前半句「本周剩余翻牌次数：」和后半句「0/3」，
+        只看 count_box 会拿不到数字。所以先在整行文本里找 N/M，找不到再
+        去同一行（y 相差 12px 内）右侧的独立片段里找。
+        """
+        pattern = re.compile(r"(\d+)\s*/\s*(\d+)")
+        if count_box:
+            m = pattern.search(count_box[0])
+            if m:
+                return int(m.group(1))
+            cy = count_box[2]
+            near = [t for t in texts if abs(t[2] - cy) <= 12 and t[1] > count_box[1]]
+            for t in sorted(near, key=lambda t: t[1]):
+                m = pattern.search(t[0])
+                if m:
+                    return int(m.group(1))
+        for t in texts:
+            if "翻牌次数" in t[0] or "翻牌" in t[0]:
+                m = pattern.search(t[0])
+                if m:
+                    return int(m.group(1))
+        return None
+
     def expedition_battle_info(self, img=None, texts=None):
         """识别远征战斗准备页 / 怪物强化弹窗。
 
@@ -2749,7 +2779,7 @@ class GameBot:
         if texts is None:
             texts = self._ocr_text_boxes(img, min_score=0.5)
         h, _ = img.shape[:2]
-        # 每天前几次征途结束会先出「惊喜奖励」翻牌页，必须点卡片空白处才继续；
+        # 每天前几次征途结束会先出「惊喜奖励」翻牌页，必须点卡片才继续；
         # 它没有「挑战成功/点击空白处继续」，不单独判会落到 None → 走大厅导航乱上滑。
         bonus_title = next((t for t in texts if "惊喜奖励" in t[0]), None)
         bonus_count = next((t for t in texts if "翻牌次数" in t[0]), None)
@@ -2760,6 +2790,7 @@ class GameBot:
                 "phase": "bonus_cards",
                 "title": bonus_title,
                 "count": bonus_count,
+                "remain": self._bonus_remain_count(texts, bonus_count),
             }
         # 小怪结算层盖在准备页 HUD 上：顶部「剩余时间/首领血量」仍在，
         # 若不先识别会落入 prep 空等小怪血条（双人打不过清完小怪后卡死）。
@@ -2928,16 +2959,45 @@ class GameBot:
         「回基地 → 历练大厅 → 上滑找挑战按钮」的导航链（那会在弹窗上空滑）。
         """
         if info.get("phase") == "bonus_cards":
-            # 翻牌页：点第一张卡片的空白处（名字下方、道具上方那一片）。
-            # 坐标按 542x1010 实测的卡片布局取比例，换分辨率时跟随缩放。
+            # 翻牌页退出规则（用户实机确认）：
+            #   剩余次数 > 0 → 按顺序点四张卡片各一次，最后点「本周剩余翻牌次数」文字退出
+            #   剩余次数 = 0 → 问号卡已翻不动，直接点该文字退出
+            # 曾经卡死的原因：无论次数都只点第一张卡，次数用完后那张卡点不动，
+            # 11 秒一轮空转到天荒地老。
             img = info.get("img")
             h, w = (img.shape[:2] if img is not None else (1010, 542))
-            pos = self._client_xy(int(0.30 * w), int(0.445 * h))
+            remain = info.get("remain")
+            # 四张卡片中心比例：实测 542x1010 下为 x=164/381、y=415/733
+            card_points = [
+                (0.3026 * w, 0.4109 * h),
+                (0.7030 * w, 0.4109 * h),
+                (0.3026 * w, 0.7257 * h),
+                (0.7030 * w, 0.7257 * h),
+            ]
+            if remain is None or remain > 0:
+                for idx, (cx, cy) in enumerate(card_points, 1):
+                    pos = self._client_xy(int(cx), int(cy))
+                    if not pos:
+                        break
+                    self.click(*pos)
+                    self._log_throttled(
+                        "expedition.bonus",
+                        f"[{tag}] 点击「惊喜奖励」第{idx}张卡片",
+                    )
+                    time.sleep(0.4)
+            # 退出入口：点「本周剩余翻牌次数」文字位置
+            count_box = info.get("count")
+            if count_box:
+                exit_xy = (count_box[1], count_box[2])
+            else:
+                exit_xy = (0.4982 * w, 0.9114 * h)
+            pos = self._client_xy(int(exit_xy[0]), int(exit_xy[1]))
             if pos:
                 self.click(*pos)
                 self._log_throttled(
-                    "expedition.bonus",
-                    f"[{tag}] 点击「惊喜奖励」卡片空白处",
+                    "expedition.bonus.exit",
+                    f"[{tag}] 点击「本周剩余翻牌次数」退出翻牌页"
+                    f"（剩余次数 {remain}）",
                 )
                 time.sleep(0.3)
             return True
@@ -3608,7 +3668,12 @@ class GameBot:
 
         用途：房间/大厅判定失败时，直接回答"这一帧到底哪个模板没命中"，
         避免凭猜测改判据。节流 min_interval 秒，避免主循环刷屏和堆截图。
+
+        仅在 self.zhentu_diag_enabled 打开时取证（GUI 开关，默认关闭）：
+        每次取证要额外截一帧并写一张 PNG，日常运行纯属浪费磁盘。
         """
+        if not getattr(self, "zhentu_diag_enabled", False):
+            return
         now = time.time()
         if now - getattr(self, "_zhentu_diag_last", 0) < min_interval:
             return
@@ -5287,7 +5352,8 @@ class GameBot:
 
                 # 战斗/结算判据落空时留现场：记录 OCR 文本（10 秒节流），
                 # 否则结算页漏识别时只有「未识别当前页面」刷屏，拿不到证据。
-                if battle_texts:
+                # 仅在诊断开关打开时打印，日常运行不刷屏。
+                if battle_texts and self.zhentu_diag_enabled:
                     self._log_throttled(
                         "zhentu.battle.miss",
                         "[征途诊断] 战斗判据落空 OCR: "
@@ -5534,6 +5600,8 @@ class GameBotGUI:
                     # 加载匹配日志开关（默认关闭）
                     match_log_enabled = config.get("match_log_enabled", False)
                     self.match_log_var.set(match_log_enabled)
+                    # 加载征途现场取证开关（默认关闭，避免堆现场帧）
+                    self.zhentu_diag_var.set(config.get("zhentu_diag_enabled", False))
                     # 加载战斗次数
                     max_battle_count = config.get("max_battle_count", 0)
                     self.max_battle_count_var.set(max_battle_count)
@@ -5654,6 +5722,7 @@ class GameBotGUI:
                 "mainline_auto_next": self.mainline_auto_next_var.get(),
                 "background_mode": self.background_mode_var.get(),
                 "match_log_enabled": self.match_log_var.get(),
+                "zhentu_diag_enabled": self.zhentu_diag_var.get(),
                 "max_battle_count": self.max_battle_count_var.get(),
                 "battle_time": self.battle_time_var.get(),
                 "recruit_click_interval": self.recruit_interval_var.get(),
@@ -5820,6 +5889,17 @@ class GameBotGUI:
             variable=self.match_log_var,
         )
         self.match_log_check.grid(row=1, column=0, sticky=tk.W)
+
+        # 征途现场取证（排查用，默认关闭）：开启后判据落空会存现场帧 PNG，
+        # 每张约 0.86MB，长时间运行会堆出几百 MB，日常务必保持关闭。
+        # 与「匹配日志」同行右侧摆放，不新增行，避免窗口高度不够裁掉底部控件。
+        self.zhentu_diag_var = tk.BooleanVar(value=False)
+        self.zhentu_diag_check = ttk.Checkbutton(
+            run_opts,
+            text="征途现场取证（排查用，占磁盘）",
+            variable=self.zhentu_diag_var,
+        )
+        self.zhentu_diag_check.grid(row=1, column=1, sticky=tk.W, padx=(12, 0))
 
         self.exclude_ammo_var = tk.BooleanVar(value=False)
         self.exclude_ammo_check = ttk.Checkbutton(
@@ -6248,6 +6328,7 @@ class GameBotGUI:
                 self.background_mode_var.get(),
                 self.match_log_var.get(),
                 False,
+                self.zhentu_diag_var.get(),
                 self.recruit_interval_var.get(),
                 priority_derivatives,
                 exclude_ammo,
@@ -6270,6 +6351,8 @@ class GameBotGUI:
                 return
             if self.match_log_var.get():
                 print("[匹配日志] 已开启：模板匹配分数将记录到 bot.log")
+            if self.zhentu_diag_var.get():
+                print("[征途诊断] 已开启：判据落空会存现场帧 PNG，较占磁盘，排查完请关闭")
             print(
                 f"[抢队] 点间隔 {self.recruit_interval_var.get():.2f}s，"
                 f"按新队伍出现统计抢中率"
