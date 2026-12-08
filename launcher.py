@@ -213,7 +213,43 @@ def _attach_license_controls(root) -> None:
         root.title("%s — %s" % (root.title(), text))
 
 
+_INSTANCE_MUTEX = None
+_SINGLE_INSTANCE_NAME = "Local\\ShootAtZombies.SingleInstance"
+
+
+def _acquire_single_instance(name: str = _SINGLE_INSTANCE_NAME) -> bool:
+    """系统级命名互斥。已有实例返回 False；本进程已持有则返回 True。
+
+    不放在 check_license 上：第二个进程应在验授权、计心跳之前直接退出，
+    否则两套心跳会把 used_seconds 双计。
+    """
+    global _INSTANCE_MUTEX
+    if _INSTANCE_MUTEX:
+        return True
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.SetLastError.argtypes = [ctypes.c_uint]
+    kernel32.SetLastError.restype = None
+    kernel32.SetLastError(0)
+    handle = kernel32.CreateMutexW(None, 0, name)
+    if not handle:
+        return True
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return False
+    _INSTANCE_MUTEX = handle
+    return True
+
+
 def main() -> int:
+    if not _acquire_single_instance():
+        return 0
     _prepare_paths()
     # 中文安装路径兼容：必须在 import game_bot 之前打补丁，
     # 否则 game_bot 模块加载的模板会走有缺陷的 cv2.imread。

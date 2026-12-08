@@ -12,6 +12,8 @@
   许可复活（第六轮 B-1）；perpetual 不做任何时间校验。
 - high_water 是「历史最晚可信时间」，只增不减；自愈可以下调 last_seen，
   但绝不能下调 high_water，否则到期判据会被回拨绕过。
+- used_seconds 比可信日历超前超过容差时，只有交叉校验通过才把它收到
+  日历已过秒数；直接调用 validate() 仍然拒绝。
 """
 from __future__ import annotations
 
@@ -28,6 +30,8 @@ LICENSE_VERSION = 1
 APP_NAME = "ShootAtZombies"
 VALID_TYPES = ("perpetual", "timed")
 USAGE_SKEW_TOLERANCE = 3600      # 累计运行时长相对日历时长的允许偏差
+# 必须整句相等。含「或联网」的回拨文案是另一条路径，不能一起收 used_seconds。
+_USED_SECONDS_ROLLBACK = "系统时间异常回拨，请校准时间后重试"
 MIN_IAT_SKEW = 3600              # 作者端/客户端都用 NTP，容差收敛为 1 小时
 TRIAL_ORDER = "TRIAL"
 TRIAL_DURATION_SECONDS = 2 * 86400
@@ -522,6 +526,51 @@ def scan_revocations() -> int:
     return applied
 
 
+def _clamp_used_seconds(state: dict, now: int) -> dict | None:
+    """把 used_seconds 收到 max(now, high_water) 已过的日历秒数。其它字段不动。
+
+    max(now, high_water) 早于 activated_at 时返回 None，避免收成 0。
+    """
+    activated_at = state_store.as_int(state.get("activated_at", 0))
+    effective = max(int(now), _high_water(state))
+    if effective < activated_at:
+        return None
+    used = state_store.as_int(state.get("used_seconds", 0))
+    calendar_elapsed = effective - activated_at
+    if used <= calendar_elapsed:
+        return None
+    candidate = dict(state)
+    candidate["used_seconds"] = calendar_elapsed
+    return candidate
+
+
+def _heal_time_rollback(state, now, reason, last_seen, high_water, revalidate):
+    """回拨自愈。revalidate(state) -> (ok, reason, extra)。
+
+    失败时状态为 None，调用方不得写盘。used 超前只改 used_seconds；
+    其它回拨文案仍只下调 last_seen，high_water 只增不减。
+    """
+    if reason == _USED_SECONDS_ROLLBACK:
+        candidate = _clamp_used_seconds(state, now)
+    else:
+        candidate = dict(state)
+        candidate["last_seen"] = min(last_seen, now)
+        candidate["high_water"] = max(high_water, now)
+    if candidate is None:
+        return False, reason, None, None
+    ok, reason2, extra = revalidate(candidate)
+    if (not ok and reason2 == _USED_SECONDS_ROLLBACK
+            and reason != _USED_SECONDS_ROLLBACK):
+        clamped = _clamp_used_seconds(candidate, now)
+        if clamped is None:
+            return False, reason2, extra, None
+        ok, reason2, extra = revalidate(clamped)
+        candidate = clamped
+    if not ok:
+        return False, reason2, extra, None
+    return True, reason2, extra, candidate
+
+
 def check_license(strict_time: bool = False) -> tuple[bool, str]:
     """启动时校验（不弹界面），并刷新 last_seen / high_water。
 
@@ -565,14 +614,15 @@ def check_license(strict_time: bool = False) -> tuple[bool, str]:
             now = clock.trusted_now()
             ok, reason = _validate_trial(state, now)
             if not ok and "回拨" in reason and cross_checked:
-                candidate = dict(working)
-                candidate["last_seen"] = min(last_seen, now)
-                candidate["high_water"] = max(high_water, now)
-                ok2, reason2 = _validate_trial(candidate, now)
-                if not ok2:
-                    outcome["result"] = (ok2, reason2)
+                def _recheck(candidate):
+                    ok2, reason2 = _validate_trial(candidate, now)
+                    return ok2, reason2, None
+                ok, reason, _extra, healed = _heal_time_rollback(
+                    working, now, reason, last_seen, high_water, _recheck)
+                if healed is None:
+                    outcome["result"] = (ok, reason)
                     return None
-                working, ok, reason = candidate, ok2, reason2
+                working = healed
             if ok and strict_time and not cross_checked:
                 outcome["result"] = (
                     False,
@@ -596,17 +646,21 @@ def check_license(strict_time: bool = False) -> tuple[bool, str]:
         ok, payload, reason = validate(state["token"], state=state)
 
         if not ok and "回拨" in reason and cross_checked:
-            # 诚实 NTP 认为时间更早：修正被污染的高水位后重验，避免误伤。
-            # **重验失败绝不写盘**：否则每次投毒都能合法擦除一次高水位。
+            # 诚实 NTP 下才自愈。used 超前只收 used_seconds；其它回拨只下调
+            # last_seen。high_water 只增不减。重验失败绝不写盘。
             now = clock.trusted_now()
-            candidate = dict(working)
-            candidate["last_seen"] = min(last_seen, now)
-            candidate["high_water"] = max(high_water, now)
-            ok2, payload2, reason2 = validate(state["token"], state=candidate)
-            if not ok2:
-                outcome["result"] = (ok2, reason2)
+
+            def _recheck(candidate):
+                ok2, payload2, reason2 = validate(
+                    state["token"], state=candidate)
+                return ok2, reason2, payload2
+
+            ok, reason, payload, healed = _heal_time_rollback(
+                working, now, reason, last_seen, high_water, _recheck)
+            if healed is None:
+                outcome["result"] = (ok, reason)
                 return None
-            working, ok, payload, reason = candidate, ok2, payload2, reason2
+            working = healed
 
         if (ok and strict_time and payload and
                 payload.get("type") == "timed" and not cross_checked):

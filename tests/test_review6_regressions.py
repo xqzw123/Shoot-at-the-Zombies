@@ -487,5 +487,120 @@ class TestOcrRuntimePackaging(LicensingTestCase):
         self.assertTrue(models, "发布包缺少 OCR 模型文件，客户机选技能会失效")
 
 
+class TestUsedSecondsCalendarHeal(LicensingTestCase):
+    """used 比可信日历超前时，只在 check_license 的交叉校验路径上收回。"""
+
+    def _ahead(self, hours_ahead=2):
+        token = self.issue(typ="timed", days=30)
+        self.assertTrue(self.activate(token)[0])
+        now = self.advance(10 * 3600)
+        state = state_store.load_state()
+        calendar = now - state_store.as_int(state["activated_at"])
+        state["used_seconds"] = calendar + hours_ahead * 3600
+        state_store.save_state(state)
+        return token, calendar
+
+    def test_validate_still_rejects_used_ahead_of_calendar(self):
+        token, _calendar = self._ahead()
+        ok, _, reason = license_core.validate(token)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "系统时间异常回拨，请校准时间后重试")
+
+    def test_check_license_clamps_used_when_cross_checked(self):
+        _token, calendar = self._ahead()
+        ok, reason = license_core.check_license()
+        self.assertTrue(ok, reason)
+        self.assertEqual(state_store.load_state()["used_seconds"], calendar)
+
+    def test_check_license_rejects_without_cross_check_and_does_not_write(self):
+        _token, calendar = self._ahead()
+        before = state_store.load_state()
+        with mock.patch.object(license_core.clock, "time_is_cross_checked",
+                               return_value=False):
+            ok, reason = license_core.check_license()
+        self.assertFalse(ok)
+        self.assertEqual(reason, "系统时间异常回拨，请校准时间后重试")
+        loaded = state_store.load_state()
+        self.assertEqual(loaded["used_seconds"], calendar + 2 * 3600)
+        self.assertEqual(loaded["used_seconds"], before["used_seconds"])
+        self.assertEqual(loaded["last_seen"], before["last_seen"])
+        self.assertEqual(loaded.get("high_water"), before.get("high_water"))
+
+    def test_does_not_zero_used_when_now_before_activation(self):
+        token = self.issue(typ="timed", days=30)
+        self.assertTrue(self.activate(token)[0])
+        state = state_store.load_state()
+        self.now[0] = BASE_TIME - 3 * 3600
+        state["last_seen"] = self.now[0]
+        state["high_water"] = 0
+        state["used_seconds"] = 5 * 3600
+        state_store.save_state(state)
+        ok, reason = license_core.check_license()
+        self.assertFalse(ok)
+        self.assertEqual(reason, "系统时间异常回拨，请校准时间后重试")
+        loaded = state_store.load_state()
+        self.assertEqual(loaded["used_seconds"], 5 * 3600)
+        self.assertEqual(loaded["high_water"], 0)
+
+    def test_heal_does_not_lower_existing_high_water(self):
+        token = self.issue(typ="timed", days=30)
+        self.assertTrue(self.activate(token)[0])
+        now = self.advance(10 * 3600)
+        # 落在回拨容差内，重验能通过；自愈仍不得把已有 high_water 拉低。
+        high_water = now + 600
+        state = state_store.load_state()
+        state["high_water"] = high_water
+        state["last_seen"] = high_water
+        calendar = high_water - BASE_TIME
+        state["used_seconds"] = calendar + 2 * 3600
+        state_store.save_state(state)
+        ok, reason = license_core.check_license()
+        self.assertTrue(ok, reason)
+        loaded = state_store.load_state()
+        self.assertEqual(loaded["high_water"], high_water)
+        self.assertEqual(loaded["used_seconds"], calendar)
+
+    def test_trial_clamps_used_the_same_way(self):
+        self.assertTrue(license_core.check_license()[0])
+        now = self.advance(10 * 3600)
+        state = state_store.load_state()
+        calendar = now - state_store.as_int(state["activated_at"])
+        state["used_seconds"] = calendar + 2 * 3600
+        state_store.save_state(state)
+        ok, reason = license_core.check_license()
+        self.assertTrue(ok, reason)
+        self.assertEqual(state_store.load_state()["used_seconds"], calendar)
+
+
+class TestSingleInstanceMutex(unittest.TestCase):
+    def tearDown(self):
+        import launcher
+        handle = launcher._INSTANCE_MUTEX
+        launcher._INSTANCE_MUTEX = None
+        if handle and os.name == "nt":
+            import ctypes
+            ctypes.WinDLL("kernel32").CloseHandle(handle)
+
+    def test_second_handle_on_same_name_is_rejected(self):
+        import launcher
+        name = "Local\\ShootAtZombies.Test.%d" % os.getpid()
+        launcher._INSTANCE_MUTEX = None
+        self.assertTrue(launcher._acquire_single_instance(name))
+        held = launcher._INSTANCE_MUTEX
+        launcher._INSTANCE_MUTEX = None
+        try:
+            self.assertFalse(launcher._acquire_single_instance(name))
+        finally:
+            launcher._INSTANCE_MUTEX = held
+
+    def test_main_returns_before_startup_when_instance_exists(self):
+        import launcher
+        with mock.patch.object(launcher, "_acquire_single_instance",
+                               return_value=False), \
+             mock.patch.object(launcher, "_prepare_paths") as prep:
+            self.assertEqual(launcher.main(), 0)
+        prep.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

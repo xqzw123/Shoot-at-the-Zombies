@@ -5,7 +5,7 @@
 #define MyAppName "向僵尸开炮助手"
 ; 每次发版**必须**递增；否则覆盖安装时 Inno Setup 无法区分新旧版本。
 ; 建议与发版清单一起核对，或由构建脚本注入。
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppPublisher "jiangshikaipao"
 #define MyAppExeName "jiangshikaipao.exe"
 
