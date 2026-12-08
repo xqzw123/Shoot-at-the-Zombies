@@ -396,6 +396,8 @@ class GameBot:
         self.skill_capture_enabled = bool(skill_capture_enabled)
         self._ocr_engine = None
         self._ocr_load_failed = False
+        # 单次选技能决策内 OCR 调用次数（找卡顶/卡名），供日志与回归断言
+        self._skill_ocr_call_count = 0
         self.rich_mode = rich_mode
         # 环球指定好友：勾选后不走"发布招募"，而是在组队邀请弹窗的好友页
         # 滚动查找目标昵称并邀请；游戏侧邀请有 60 秒冷却。
@@ -1682,6 +1684,7 @@ class GameBot:
         if roi.size == 0:
             return ""
         try:
+            self._skill_ocr_call_count = getattr(self, "_skill_ocr_call_count", 0) + 1
             big = cv2.resize(roi, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
             result, _ = engine(big)
             if not result:
@@ -1716,6 +1719,7 @@ class GameBot:
             return ""
         try:
             # RapidOCR 接受 BGR ndarray；结果 [(box, text, score), ...]
+            self._skill_ocr_call_count = getattr(self, "_skill_ocr_call_count", 0) + 1
             result, _ = engine(roi)
             if not result:
                 return ""
@@ -1728,6 +1732,49 @@ class GameBot:
             if self.match_log_enabled:
                 print(f"[OCR] 卡名识别失败: {e}")
             return ""
+
+    @staticmethod
+    def _family_label_from_detail(display):
+        """detail 展示串 → 大类名（去掉 /衍生 与 [偏好] 后缀）。"""
+        text = str(display or "").strip()
+        if "/" in text:
+            text = text.split("/", 1)[0]
+        if "[" in text:
+            text = text.split("[", 1)[0]
+        return text.strip()
+
+    def _slots_needing_skill_ocr(self, detail):
+        """根据图标阶段 detail 决定哪些卡位必须 OCR。
+
+        条件（满足任一）：
+          - 采集截图开启 → 全部卡位（标注需要卡名）
+          - 图标未识别 (rank>=999 / 未识别)
+          - 排除元素弹药且大类为枪械
+          - 同一 family_rank 出现 ≥2 张，且该大类配置了偏好衍生
+        """
+        if not detail:
+            return frozenset()
+        if self.skill_capture_enabled:
+            return frozenset(int(d[0]) for d in detail)
+        need = set()
+        by_rank = {}
+        for item in detail:
+            slot, rank = int(item[0]), int(item[1])
+            family = self._family_label_from_detail(item[3] if len(item) > 3 else "")
+            if rank >= 999 or family in ("", "未识别"):
+                need.add(slot)
+                continue
+            if self.exclude_element_ammo and family == "枪械":
+                need.add(slot)
+            by_rank.setdefault(rank, []).append((slot, family))
+        for items in by_rank.values():
+            if len(items) < 2:
+                continue
+            for slot, family in items:
+                prefs = (self.priority_derivatives or {}).get(family) or []
+                if any(n and str(n).strip() for n in prefs):
+                    need.add(slot)
+        return frozenset(need)
 
     @classmethod
     def _family_from_derivative(cls, card_name):
@@ -1808,7 +1855,7 @@ class GameBot:
     def _preferred_skill_slots(self, img, client_centers, scale=None,
                                return_detail=False, roi_half=None, min_tpl_side=60,
                                use_ocr=None, do_capture=False, use_derivative_name=False,
-                               derivative_roi=None):
+                               derivative_roi=None, icon_detail=None):
         """全模式共用：按 优先技能 → 同族偏好衍生 → SKILL_LIST → 左到右 排序。
 
         图标只认大类；OCR 认卡名后，在同一 family_rank 内用衍生偏好细分。
@@ -1817,6 +1864,8 @@ class GameBot:
 
         性能：Phase1 只扫优先技能；未识别才 Phase2 扫 SKILL_LIST。
         同 phase 内得分 ≥ SKILL_MATCH_EARLY_STOP 则早停。
+        OCR 懒触发：仅 `_slots_needing_skill_ocr` 指出的卡位才读字。
+        icon_detail: 翻牌阶段已算出的 detail，传入则跳过模板匹配、只补必要 OCR。
 
         use_ocr: None=按配置自动；翻牌等待帧传 False，最终决策帧传 True。
         do_capture: 仅最终决策时 True，避免每帧存图。
@@ -1837,11 +1886,10 @@ class GameBot:
         n_prio = len(prio_groups)
         early = self.SKILL_MATCH_EARLY_STOP
 
-        need_ocr = self._need_skill_ocr() if use_ocr is None else bool(use_ocr)
-        slot_rank, detail, excluded = [], [], []
+        want_ocr = self._need_skill_ocr() if use_ocr is None else bool(use_ocr)
         half_w, half_h = roi_half if roi_half else (95, 115)
 
-        def _best_in_phase(groups, names, rank_base):
+        def _best_in_phase(cx, cy, groups, names, rank_base):
             """在一组大类里取最佳分；得分达 early-stop 则不再扫后续大类。"""
             rank, score, best_name = 999, 0.0, "未识别"
             for i, templates in enumerate(groups):
@@ -1855,20 +1903,45 @@ class GameBot:
                         break
             return rank, score, best_name
 
-        for slot, (cx, cy) in enumerate(client_centers):
-            rank, score, best_name = 999, 0.0, "未识别"
-            if prio_groups:
-                rank, score, best_name = _best_in_phase(
-                    prio_groups, prio_names, 0)
-            # Phase1 无命中（阈值下返回 0 → rank 仍 999）才扫全量
-            if rank >= 999 and full_groups:
-                rank, score, best_name = _best_in_phase(
-                    full_groups, full_names, n_prio)
+        # 图标阶段：复用翻牌 detail，或现场两段匹配
+        icon_rows = []  # (slot, cx, cy, rank, score, best_name)
+        if icon_detail is not None:
+            by_slot = {int(d[0]): d for d in icon_detail}
+            for slot, (cx, cy) in enumerate(client_centers):
+                d = by_slot.get(slot)
+                if d:
+                    rank = int(d[1])
+                    score = float(d[2])
+                    best_name = self._family_label_from_detail(d[3])
+                    if not best_name:
+                        best_name = "未识别"
+                else:
+                    rank, score, best_name = 999, 0.0, "未识别"
+                icon_rows.append((slot, cx, cy, rank, score, best_name))
+        else:
+            for slot, (cx, cy) in enumerate(client_centers):
+                rank, score, best_name = 999, 0.0, "未识别"
+                if prio_groups:
+                    rank, score, best_name = _best_in_phase(
+                        cx, cy, prio_groups, prio_names, 0)
+                if rank >= 999 and full_groups:
+                    rank, score, best_name = _best_in_phase(
+                        cx, cy, full_groups, full_names, n_prio)
+                icon_rows.append((slot, cx, cy, rank, score, best_name))
 
-            # 卡顶标题栏是衍生技能名（伤害增幅/轰炸增伤…），优先读它；
-            # 读不到再回退到图标下方的效果描述老逻辑。
+        ocr_slots = frozenset()
+        if want_ocr:
+            prelim = [
+                (slot, rank, score, best_name)
+                for slot, _cx, _cy, rank, score, best_name in icon_rows
+            ]
+            ocr_slots = self._slots_needing_skill_ocr(prelim)
+
+        slot_rank, detail, excluded = [], [], []
+        for slot, cx, cy, rank, score, best_name in icon_rows:
             card_name = ""
-            if need_ocr:
+            if slot in ocr_slots:
+                # 卡顶标题栏是衍生技能名；读不到再回退效果描述。
                 if use_derivative_name:
                     if derivative_roi:
                         d_hw, d_top, d_bot = derivative_roi
@@ -1878,8 +1951,7 @@ class GameBot:
                         card_name = self._ocr_card_derivative(img, cx, cy)
                 if not card_name:
                     card_name = self._ocr_card_name(img, cx, cy)
-            # 兜底：翻牌中途图标未翻开（模板分0→rank999），但标题栏文字已可读，
-            # 用 OCR 衍生名反查大类，避免高优先技能因图标没翻出来被排到最后。
+            # 兜底：图标未翻开但标题可读 → OCR 反查大类
             if rank >= 999 and card_name:
                 guess = self._family_from_derivative(card_name)
                 if guess:
@@ -1890,7 +1962,7 @@ class GameBot:
                 excluded.append(slot)
                 display = f"{best_name}/{card_name or '?'}[排除]"
                 detail.append((slot, 9999, score, display))
-                if self.match_log_enabled or need_ocr:
+                if self.match_log_enabled or want_ocr:
                     print(f"[选技能] 卡{slot} 排除={display}")
                 continue
 
@@ -1899,10 +1971,9 @@ class GameBot:
             display = best_name if not card_name else f"{best_name}/{card_name}"
             if hit_word:
                 display += f"[{hit_word}]"
-            # family → 衍生偏好 → 匹配分 → 卡位
             slot_rank.append((rank, deriv, -score, slot))
             detail.append((slot, rank, score, display))
-            if self.match_log_enabled or (need_ocr and card_name):
+            if self.match_log_enabled or (slot in ocr_slots and card_name):
                 print(
                     f"[选技能] 卡{slot} 识别={display}({score:.2f}) "
                     f"rank={rank} deriv={deriv}"
@@ -1910,7 +1981,6 @@ class GameBot:
 
         slot_rank.sort()
         ordered = [slot for _, __, ___, slot in slot_rank]
-        # 全被排除时仍按原卡位顺序兜底，避免空列表
         if not ordered:
             ordered = list(range(len(client_centers)))
         if do_capture and self.skill_capture_enabled and img is not None:
@@ -2156,8 +2226,14 @@ class GameBot:
         roi_half = (95, 115)
         min_tpl_side = 60
         icon_hits = 0
+        self._skill_ocr_call_count = 0
         t0 = time.monotonic()
         deadline = t0 + max_wait
+        preferred, detail = [], []
+        img = None
+        ax = ay = 0
+        icon_centers = []
+        click_centers = []
         for attempt in range(max_frames):
             # 预算不够再抓一帧时直接用上一帧的识别结果，避免总时长越过 max_wait
             if attempt and time.monotonic() + self.PICK_ONE_FRAME_BUDGET > deadline:
@@ -2192,14 +2268,19 @@ class GameBot:
 
         elapsed = time.monotonic() - t0
 
-        # 最终决策：带 OCR 的衍生排序 + 可选采集截图
-        # use_derivative_name 恒开：衍生名既能细分偏好，也能在大图衍生卡（图标模板打不到）时反查大类
-        preferred, detail = self._preferred_skill_slots(
-            img, icon_centers, scale=self.SKILL_TPL_SCALE_PICK_ONE,
-            return_detail=True, roi_half=roi_half, min_tpl_side=min_tpl_side,
-            use_ocr=self._need_skill_ocr(), do_capture=True,
-            use_derivative_name=True,
-        )
+        # 最终决策：复用翻牌 detail；仅必要时懒 OCR（同族细分/排除弹药/未识别）
+        # use_derivative_name 恒开：衍生名既能细分偏好，也能在大图衍生卡反查大类
+        t_post0 = time.monotonic()
+        ocr_needed = self._slots_needing_skill_ocr(detail)
+        if ocr_needed or self.skill_capture_enabled:
+            preferred, detail = self._preferred_skill_slots(
+                img, icon_centers, scale=self.SKILL_TPL_SCALE_PICK_ONE,
+                return_detail=True, roi_half=roi_half, min_tpl_side=min_tpl_side,
+                use_ocr=True, do_capture=True,
+                use_derivative_name=True,
+                icon_detail=detail,
+            )
+        post_ms = (time.monotonic() - t_post0) * 1000.0
         any_hit = [d for d in detail if d[1] < 999]
         if not any_hit:
             # 图标与 OCR 双双失败才算异常；此时才存图，避免大图衍生卡每轮刷诊断截图
@@ -2210,7 +2291,11 @@ class GameBot:
         self._click_client(cx, cy, press_delay=0.12)
         time.sleep(0.3)
         chosen = next((d[3] for d in detail if d[0] == slot), "?")
-        print(f"[{tag}] 3选1 翻牌{icon_hits}/3 识别{len(any_hit)}/3 等待{elapsed:.2f}s 优先顺序={preferred} → 点卡位{slot}({chosen}) 客户区({cx},{cy})")
+        print(
+            f"[{tag}] 3选1 翻牌{icon_hits}/3 识别{len(any_hit)}/3 "
+            f"等待{elapsed:.2f}s ocr={self._skill_ocr_call_count} post={post_ms:.0f}ms "
+            f"优先顺序={preferred} → 点卡位{slot}({chosen}) 客户区({cx},{cy})"
+        )
         return (ax, ay)
 
     def _save_skill_debug(self, img, tag, ax, ay, suffix=""):
