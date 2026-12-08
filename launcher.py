@@ -214,20 +214,15 @@ def _attach_license_controls(root) -> None:
 
 
 _INSTANCE_MUTEX = None
-_SINGLE_INSTANCE_NAME = "Local\\ShootAtZombies.SingleInstance"
+_HEARTBEAT_MUTEX = None
+_SINGLE_INSTANCE_PREFIX = "Local\\ShootAtZombies.SingleInstance"
+_HEARTBEAT_MUTEX_NAME = "Local\\ShootAtZombies.LicenseHeartbeat"
 
 
-def _acquire_single_instance(name: str = _SINGLE_INSTANCE_NAME) -> bool:
-    """系统级命名互斥。已有实例返回 False；本进程已持有则返回 True。
-
-    不放在 check_license 上：第二个进程应在验授权、计心跳之前直接退出，
-    否则两套心跳会把 used_seconds 双计。
-    """
-    global _INSTANCE_MUTEX
-    if _INSTANCE_MUTEX:
-        return True
+def _create_named_mutex(name: str):
+    """CreateMutexW；返回 (handle|None, already_exists: bool)。"""
     if sys.platform != "win32":
-        return True
+        return object(), False
     import ctypes
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
@@ -239,16 +234,114 @@ def _acquire_single_instance(name: str = _SINGLE_INSTANCE_NAME) -> bool:
     kernel32.SetLastError(0)
     handle = kernel32.CreateMutexW(None, 0, name)
     if not handle:
-        return True
+        return None, False
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-        kernel32.CloseHandle(handle)
+        return handle, True
+    return handle, False
+
+
+def _acquire_single_instance(name: str) -> bool:
+    """渠道级命名互斥。同渠道已有实例返回 False；本进程已持有则返回 True。
+
+    微信 / 应用宝用不同 mutex 名，允许同机双开；同渠道仍禁止，避免抢同一窗。
+    """
+    global _INSTANCE_MUTEX
+    if _INSTANCE_MUTEX:
+        return True
+    handle, exists = _create_named_mutex(name)
+    if handle is None:
+        return True
+    if exists:
+        if sys.platform == "win32":
+            import ctypes
+            ctypes.WinDLL("kernel32").CloseHandle(handle)
         return False
     _INSTANCE_MUTEX = handle
     return True
 
 
+def _try_own_heartbeat(name: str = _HEARTBEAT_MUTEX_NAME) -> bool:
+    """全机只允许一个进程累加 used_seconds；第二实例跳过心跳。"""
+    global _HEARTBEAT_MUTEX
+    if _HEARTBEAT_MUTEX:
+        return True
+    handle, exists = _create_named_mutex(name)
+    if handle is None:
+        return True
+    if exists:
+        if sys.platform == "win32":
+            import ctypes
+            ctypes.WinDLL("kernel32").CloseHandle(handle)
+        return False
+    _HEARTBEAT_MUTEX = handle
+    return True
+
+
+def _normalize_channel(channel) -> str:
+    """与 game_bot.normalize_window_channel 对齐；避免抢互斥前 import game_bot。"""
+    text = str(channel or "").strip().lower()
+    raw = str(channel or "").strip()
+    if text in ("androws", "appbao", "yingyongbao") or raw == "应用宝":
+        return "androws"
+    return "wechat"
+
+
+def resolve_launch_channel(config: dict | None = None) -> str:
+    """启动渠道：--channel 优先，否则读 config.window_channel，默认微信。"""
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--channel", default=None)
+    args, _unknown = parser.parse_known_args()
+    if args.channel:
+        return _normalize_channel(args.channel)
+    if config and config.get("window_channel"):
+        return _normalize_channel(config.get("window_channel"))
+    return "wechat"
+
+
+def _load_launch_config() -> dict:
+    """读 config.json（发布版在 %APPDATA%，开发态在 CWD）。失败返回 {}。"""
+    import json
+    path = os.path.join(os.getcwd(), "config.json")
+    app_path = os.path.join(state_store.app_dir(), "config.json")
+    for candidate in (path, app_path):
+        try:
+            if os.path.isfile(candidate):
+                with open(candidate, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    return data
+        except (OSError, ValueError, TypeError):
+            continue
+    return {}
+
+
+def _channel_instance_mutex_name(channel: str) -> str:
+    return "%s.%s" % (_SINGLE_INSTANCE_PREFIX, _normalize_channel(channel))
+
+
+def _warn_instance_exists(channel: str) -> None:
+    label = "应用宝" if _normalize_channel(channel) == "androws" else "微信"
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            "「%s」渠道已有助手在运行。\n"
+            "同机双开请让两个实例分别选微信 / 应用宝，"
+            "或用 --channel androws 启动第二份。" % label,
+            "无法启动",
+            0x10,
+        )
+    except Exception:
+        pass
+
+
 def main() -> int:
-    if not _acquire_single_instance():
+    # 先解析渠道再抢互斥：微信与应用宝可并存；同渠道第二份直接退出。
+    channel = resolve_launch_channel(_load_launch_config())
+    if not _acquire_single_instance(_channel_instance_mutex_name(channel)):
+        _warn_instance_exists(channel)
         return 0
     _prepare_paths()
     # 中文安装路径兼容：必须在 import game_bot 之前打补丁，
@@ -258,6 +351,7 @@ def main() -> int:
 
     root = tk.Tk()
     root.withdraw()
+    owns_heartbeat = False
     try:
         if not _verify_release_secrets():
             raise RuntimeError("启动自检失败，详见 startup_error.log")
@@ -265,10 +359,18 @@ def main() -> int:
         clock.start_time_refresher()
         if not license_core.ensure_license(parent=root):
             return 0
-        license_core.start_heartbeat()
+        owns_heartbeat = _try_own_heartbeat()
+        if owns_heartbeat:
+            license_core.start_heartbeat()
         root.deiconify()
         import game_bot
         gui = game_bot.GameBotGUI(root)
+        # 启动参数/配置的渠道写入 GUI，避免与互斥名不一致
+        try:
+            gui.window_channel_var.set(
+                game_bot.normalize_window_channel(channel))
+        except Exception:
+            pass
         _attach_license_controls(root)
 
         # 运行中限时到期或撤销令生效会主动退出，不依赖用户重启，
@@ -277,7 +379,8 @@ def main() -> int:
         root.mainloop()
     finally:
         # 先停心跳并等写线程收尾，避免退出时与状态写入竞态
-        license_core.stop_heartbeat()
+        if owns_heartbeat:
+            license_core.stop_heartbeat()
         clock.stop_time_refresher()
         try:
             root.destroy()

@@ -454,15 +454,13 @@ class TestZhentuReadyWait(unittest.TestCase):
         room = block.split("# 征途房间页（准备/组队大厅）", 1)[1].split("self.zhentu_verify_room_title()", 1)[0]
         self.assertIn('find_template("zhentu-cancel-ready.png", 0.9)', room)
 
-    def test_room_miss_captures_evidence(self):
-        """房间判据落空必须取证（分数+现场帧），不允许凭猜测改判据。"""
-        main_loop = _method_source("GameBot", "main_loop")
-        block = main_loop.split("if self.mode == 6:", 1)[1].split("if self.mode in [2, 3]:", 1)[0]
-        self.assertGreaterEqual(block.count("self.zhentu_diag_room_scores("), 3)
-        src = _method_source("GameBot", "zhentu_diag_room_scores")
-        self.assertIn("take_screenshot(force_new=True)", src)
-        self.assertIn("cv2.imwrite", src)
-        self.assertIn("zhentu-cancel-ready.png", src)
+    def test_zhentu_diag_removed(self):
+        """征途现场取证已移除：无开关、无存现场帧、无诊断刷屏。"""
+        src = _game_bot_source()
+        self.assertNotIn("zhentu_diag_enabled", src)
+        self.assertNotIn("zhentu_diag_room_scores", src)
+        self.assertNotIn("征途现场取证", src)
+        self.assertNotIn("zhentu_diag_", src)
 
     def test_mode6_wait_time_is_three_minutes(self):
         """征途队伍等待上限放宽到 180 秒，其它模式仍是 60 秒。"""

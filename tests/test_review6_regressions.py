@@ -597,6 +597,7 @@ class TestSingleInstanceMutex(unittest.TestCase):
         import launcher
         with mock.patch.object(launcher, "_acquire_single_instance",
                                return_value=False), \
+             mock.patch.object(launcher, "_warn_instance_exists"), \
              mock.patch.object(launcher, "_prepare_paths") as prep:
             self.assertEqual(launcher.main(), 0)
         prep.assert_not_called()

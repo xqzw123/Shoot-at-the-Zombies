@@ -340,6 +340,93 @@ def zhentu_titles_for_gs(allowed_gs, template_dir="templates"):
     return templates, missing
 
 
+# 同名双窗：按启动渠道优先选 hwnd（微信小程序 / 应用宝 Androws）。
+WINDOW_CHANNEL_WECHAT = "wechat"
+WINDOW_CHANNEL_ANDROWS = "androws"
+WINDOW_CHANNEL_LABELS = {
+    WINDOW_CHANNEL_WECHAT: "微信",
+    WINDOW_CHANNEL_ANDROWS: "应用宝",
+}
+_CHANNEL_PATH_MARKERS = {
+    WINDOW_CHANNEL_WECHAT: ("xwechat",),
+    WINDOW_CHANNEL_ANDROWS: ("androws",),
+}
+
+
+def normalize_window_channel(channel):
+    """把 UI/配置值收敛成 wechat|androws；无法识别时默认微信。"""
+    text = str(channel or "").strip().lower()
+    if text in ("androws", "appbao", "yingyongbao", "应用宝"):
+        return WINDOW_CHANNEL_ANDROWS
+    if text in ("wechat", "微信", WINDOW_CHANNEL_WECHAT):
+        return WINDOW_CHANNEL_WECHAT
+    # 中文未 lower 成功的兜底
+    raw = str(channel or "").strip()
+    if raw == "应用宝":
+        return WINDOW_CHANNEL_ANDROWS
+    if raw == "微信":
+        return WINDOW_CHANNEL_WECHAT
+    return WINDOW_CHANNEL_WECHAT
+
+
+def _channel_path_match(exe_path, channel):
+    path = (exe_path or "").lower()
+    markers = _CHANNEL_PATH_MARKERS.get(normalize_window_channel(channel), ())
+    return any(m in path for m in markers)
+
+
+def pick_hwnd_by_channel(candidates, preferred_channel="wechat"):
+    """从 [(hwnd, exe_path), ...] 里优先选 preferred 渠道；没有则回退任一。"""
+    if not candidates:
+        return None
+    channel = normalize_window_channel(preferred_channel)
+    for hwnd, exe_path in candidates:
+        if _channel_path_match(exe_path, channel):
+            return hwnd
+    return candidates[0][0]
+
+
+def _process_exe_path(pid):
+    """QueryFullProcessImageName；失败返回空串。"""
+    access = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = ctypes.windll.kernel32.OpenProcess(access, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_uint(1024)
+        if ctypes.windll.kernel32.QueryFullProcessImageNameW(
+            handle, 0, buf, ctypes.byref(size)
+        ):
+            return buf.value
+        return ""
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def find_game_hwnd(game_title, window_channel="wechat"):
+    """枚举同名窗口，按渠道优先返回 hwnd；没有同名窗返回 0/None。"""
+    channel = normalize_window_channel(window_channel)
+    candidates = []
+
+    def _enum(hwnd, _):
+        if win32gui.GetWindowText(hwnd) != game_title:
+            return True
+        try:
+            _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+        except Exception:
+            return True
+        candidates.append((hwnd, _process_exe_path(pid)))
+        return True
+
+    try:
+        win32gui.EnumWindows(_enum, None)
+    except Exception:
+        hwnd = win32gui.FindWindow(None, game_title)
+        return hwnd or None
+    return pick_hwnd_by_channel(candidates, channel)
+
+
 class GameBot:
     def __init__(
         self,
@@ -354,7 +441,6 @@ class GameBot:
         background_mode=False,
         match_log_enabled=False,
         debug_mode=False,
-        zhentu_diag_enabled=False,
         recruit_click_interval=0.05,
         priority_derivatives=None,
         exclude_element_ammo=False,
@@ -364,6 +450,7 @@ class GameBot:
         mutual_start_role="invite",
         zhentu_allowed_gs=None,
         mainline_auto_next=False,
+        window_channel="wechat",
     ):
         self.running = True
         # 单步调试模式：主循环每轮开头阻塞在 step_event，由 GUI 点"下一步"放行一轮。
@@ -381,6 +468,7 @@ class GameBot:
         self._peek_until = 0
         """初始化游戏机器人"""
         self.game_title = game_title
+        self.window_channel = normalize_window_channel(window_channel)
         # 后台模式：截图用PrintWindow、点击用PostMessage，不占用真实鼠标键盘
         self.background_mode = background_mode
         self.hwnd = None
@@ -507,10 +595,6 @@ class GameBot:
         # 由 GUI 复选框控制，默认关闭，避免日常运行时产生大量日志。
         self.match_log_enabled = match_log_enabled
         self._match_log_state = {}      # {模板名: (状态桶, 上次打印时间)}
-        # 征途现场取证：房间/战斗判据落空时打印分数并保存现场帧。
-        # 默认关闭——每次落空都会额外截一帧并写一张 PNG（实测约 0.86MB/张），
-        # 长时间运行会堆出几百张、几百 MB。排查时在 GUI 勾选后再开。
-        self.zhentu_diag_enabled = zhentu_diag_enabled
         self.MATCH_LOG_INTERVAL = 20    # 同一模板状态不变时的最短重复间隔(秒)
         self.MATCH_LOG_NEAR = 0.28      # 低于阈值但在该范围内记为"接近阈值"(重点诊断信号)
         # 模式状态机日志节流：同一状态键 10 秒内只打印一次，避免主循环刷屏。
@@ -564,10 +648,10 @@ class GameBot:
     # ==================== 后台模式基础设施 ====================
 
     def _get_hwnd(self):
-        """获取并缓存游戏窗口句柄"""
+        """获取并缓存游戏窗口句柄（同名多窗时按 window_channel 优先）"""
         if self.hwnd and win32gui.IsWindow(self.hwnd):
             return self.hwnd
-        self.hwnd = win32gui.FindWindow(None, self.game_title)
+        self.hwnd = find_game_hwnd(self.game_title, self.window_channel)
         return self.hwnd
 
 
@@ -953,7 +1037,8 @@ class GameBot:
                 win32gui.SetForegroundWindow(hwnd)
             left, top, right, bottom = win32gui.GetWindowRect(hwnd)
             self.game_window = (left, top, right - left, bottom - top)
-            print(f"找到游戏窗口: {self.game_window}")
+            label = WINDOW_CHANNEL_LABELS.get(self.window_channel, self.window_channel)
+            print(f"找到游戏窗口[{label}]: {self.game_window}")
             return True
         else:
             print("未找到游戏窗口")
@@ -961,8 +1046,9 @@ class GameBot:
 
     def resize_game_window(self, width=542, height=1010):
         """调整游戏窗口大小，并确保窗口处于屏幕内可见位置（便于PrintWindow截图）"""
-        hwnd = win32gui.FindWindow(None, self.game_title)
+        hwnd = find_game_hwnd(self.game_title, self.window_channel)
         if hwnd:
+            self.hwnd = hwnd
             # 最小化窗口无法调整，先恢复
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
@@ -1519,6 +1605,10 @@ class GameBot:
     PICK_ONE_FRAME_BUDGET = 0.15    # 单帧截图+识别耗时预算(实测≈0.11s)，用于卡住总时长
     # 同 phase / 同族多模板：得分达到此值即早停，避免继续穷举
     SKILL_MATCH_EARLY_STOP = 0.92
+    # 战斗内层：无弹窗降频；门铃命中后再加密（指标 2）
+    BATTLE_IDLE_SLEEP = 0.1
+    BATTLE_BUSY_SLEEP = 0.05
+    BATTLE_PATROL_LOG_INTERVAL = 60.0
 
     def _match_templates_in_roi(self, img, cx, cy, templates, threshold=0.65,
                                 scale=None, half_w=65, half_h=80, min_tpl_side=0):
@@ -2368,6 +2458,48 @@ class GameBot:
                     self.current_battle_time = time.time()
                 return xy
         return None
+
+    def _battle_ui_sentinel(self):
+        """战斗内便宜门铃：是否有需要立刻处理的 UI。
+
+        未命中 → 跳过选技能/关闭长串并降频；命中 → 跑完整动作链。
+        元素/深渊选技能标题阈值用 0.55，避免门铃比正式识别更严而漏检。
+        """
+        choose_th = 0.55 if self.mode in (4, 5) else 0.8
+        checks = (
+            ("choose-skill.png", choose_th),
+            ("choose-skill-1.png", choose_th),
+            ("open-skills.png", 0.8),
+            ("auto-close.png", 0.8),
+            ("think_tank.png", 0.8),
+            ("reconnection.png", 0.8),
+            ("close.png", 0.8),
+            ("return.png", 0.8),
+        )
+        for name, th in checks:
+            if self.find_template(name, th):
+                return True
+        return False
+
+    def _note_battle_patrol(self, full_scan):
+        """累计战斗内巡检统计，每 60s 打一行便于对比改前改后。"""
+        now = time.time()
+        st = getattr(self, "_battle_patrol_stats", None)
+        if not st:
+            st = {"t0": now, "loops": 0, "full": 0, "idle": 0}
+            self._battle_patrol_stats = st
+        st["loops"] += 1
+        if full_scan:
+            st["full"] += 1
+        else:
+            st["idle"] += 1
+        if now - st["t0"] >= self.BATTLE_PATROL_LOG_INTERVAL:
+            print(
+                f"[巡检] battle {int(self.BATTLE_PATROL_LOG_INTERVAL)}s "
+                f"loops={st['loops']} full={st['full']} idle={st['idle']}"
+            )
+            st["t0"] = now
+            st["loops"] = st["full"] = st["idle"] = 0
 
     def find_click_dont_battle_return(self):
         """判断能否点击返回按钮"""
@@ -3775,59 +3907,6 @@ class GameBot:
             if round_idx == 0:
                 self._wait_render(0.8)
         return False
-
-    def zhentu_diag_room_scores(self, tag="征途", min_interval=10.0):
-        """房间判据落空时的现场取证：打印各判据分数并保存当前帧。
-
-        用途：房间/大厅判定失败时，直接回答"这一帧到底哪个模板没命中"，
-        避免凭猜测改判据。节流 min_interval 秒，避免主循环刷屏和堆截图。
-
-        仅在 self.zhentu_diag_enabled 打开时取证（GUI 开关，默认关闭）：
-        每次取证要额外截一帧并写一张 PNG，日常运行纯属浪费磁盘。
-        """
-        if not getattr(self, "zhentu_diag_enabled", False):
-            return
-        now = time.time()
-        if now - getattr(self, "_zhentu_diag_last", 0) < min_interval:
-            return
-        self._zhentu_diag_last = now
-        img = self.take_screenshot(force_new=True)
-        if img is None:
-            print(f"[{tag}诊断] 截图失败，无法取证")
-            return
-        names = [
-            "zhentu-cancel-ready.png",
-            "expedition-ready.png",
-            "start-game-button.png",
-            "zhentu-team-hall.png",
-            "expedition-team-hall.png",
-            "zhentu-back.png",
-            "return-1.png",
-            "experience.png",
-        ] + list(getattr(self, "zhentu_title_templates", None) or ())
-        parts = []
-        for name in names:
-            tpl = self.template_cache.get(name)
-            if tpl is None:
-                tpl = cv2.imread(os.path.join(self.template_dir, name))
-                if tpl is not None:
-                    self.template_cache[name] = tpl
-            if tpl is None:
-                parts.append(f"{name}=缺模板")
-                continue
-            if tpl.shape[0] > img.shape[0] or tpl.shape[1] > img.shape[1]:
-                parts.append(f"{name}=模板过大")
-                continue
-            score = float(cv2.minMaxLoc(
-                cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED))[1])
-            parts.append(f"{name}={score:.3f}")
-        print(f"[{tag}诊断] 房间判据分数: " + ", ".join(parts))
-        path = os.path.join(self.screenshot_dir, f"zhentu_diag_{int(now)}.png")
-        try:
-            cv2.imwrite(path, img)
-            print(f"[{tag}诊断] 已保存现场帧: {path}")
-        except Exception as exc:
-            print(f"[{tag}诊断] 保存现场帧失败: {exc}")
 
     def zhentu_leave_wrong_room(self):
         """误入非征途房间（远征）：返回箭头 → 确定离开 → 统一导航重进征途。
@@ -5243,18 +5322,18 @@ class GameBot:
                 if self.mutual_mode and self._mutual_role is None:
                     self._mutual_decide_role()
 
-                # print("正在战斗中")
-                # 点击技能
-                self.find_click_skill()
-                # 点击继续战斗
-                self.find_click_auto_close()
-                # time.sleep(1)
-                # 点击重新连接
-                self.find_click_reconnection()
-                # 关闭窗口
-                self.find_click_close()
-                # 点击返回
-                self.find_click_return()
+                # 指标 2：门铃未响则跳过选技能/关闭长串并降频；命中再跑完整链。
+                if self._battle_ui_sentinel():
+                    self._note_battle_patrol(full_scan=True)
+                    self.find_click_skill()
+                    self.find_click_auto_close()
+                    self.find_click_reconnection()
+                    self.find_click_close()
+                    self.find_click_return()
+                    battle_sleep = self.BATTLE_BUSY_SLEEP
+                else:
+                    self._note_battle_patrol(full_scan=False)
+                    battle_sleep = self.BATTLE_IDLE_SLEEP
 
                 if (
                     self.battle_time > 0
@@ -5264,9 +5343,6 @@ class GameBot:
                     and self.quick_exit
                 ):
                     print(f"战斗时间超过{self.battle_time}秒,退出")
-                    # stop_button = self.find_stop()
-                    # if stop_button:
-                    #     self.click(*stop_button)
                     self.force_click_stop()
                     self.find_click_exit()
                 # 战斗时间日志节流：最多10秒打印一次，避免刷屏
@@ -5277,8 +5353,7 @@ class GameBot:
                         "战斗时间:",
                         round(time.time() - self.current_battle_time, 1),
                     )
-                # 无选技能弹窗时避免全速空扫全屏模板
-                time.sleep(0.05)
+                time.sleep(battle_sleep)
 
             # 深渊挑战模式 (mode=4)
             # 从首页自动导航进入深渊页，循环挑战直到次数用完。
@@ -5469,16 +5544,6 @@ class GameBot:
                     self.run_expedition_battle_step(battle, tag="征途")
                     continue
 
-                # 战斗/结算判据落空时留现场：记录 OCR 文本（10 秒节流），
-                # 否则结算页漏识别时只有「未识别当前页面」刷屏，拿不到证据。
-                # 仅在诊断开关打开时打印，日常运行不刷屏。
-                if battle_texts and self.zhentu_diag_enabled:
-                    self._log_throttled(
-                        "zhentu.battle.miss",
-                        "[征途诊断] 战斗判据落空 OCR: "
-                        + " | ".join(t[0] for t in battle_texts[:10]),
-                    )
-
                 # 已准备后的等待阶段：只安静等待，不再跑任何房间判定/入口链路。
                 # 之前点完准备立刻回主循环重新判定，任一帧按钮状态落空就会误判
                 # "其它页面"→去历练大厅上滑刷卡片。等待期间只要房间还在就不动。
@@ -5504,8 +5569,6 @@ class GameBot:
                         self._wait_render(1.0)
                         continue
                     # 离开房间或等待超时：退出等待，回到正常判定
-                    # 判据落空时先取证（分数+现场帧），再决定后续怎么改。
-                    self.zhentu_diag_room_scores("征途")
                     self.zhentu_ready_waiting = False
                     print("[征途] 等待结束，重新检测房间状态")
 
@@ -5563,10 +5626,6 @@ class GameBot:
                 # 不能只用卡片锚点：刚进大厅征途卡片在页面下方没露出，标题只有
                 # 0.895 会漏判，导致已在厅内却反复导航刷「导航未成功」。
                 if self.zhentu_in_lobby() or self.find_zhentu_challenge_anchor() or self.find_zhentu_title():
-                    # 大厅页必有 experience.png；它不命中说明这帧可能不是大厅
-                    # （例如已准备态房间被误判成大厅），先取证再走入口链路。
-                    if not self.find_template("experience.png", 0.85):
-                        self.zhentu_diag_room_scores("征途")
                     self.zhentu_join_team()
                     continue
 
@@ -5576,7 +5635,6 @@ class GameBot:
                 # 反复上滑刷「未找到征途卡片」。
                 # 关键：只有确认进入历练大厅(join 前 nav 成功)才走入口链路；
                 # 否则在错误页面滚卡片只会一直刷「未找到征途卡片」，先重试导航。
-                self.zhentu_diag_room_scores("征途")
                 if not self.zhentu_navigate_to_lobby():
                     continue
                 self.zhentu_join_team()
@@ -5688,6 +5746,11 @@ class GameBotGUI:
                     # 加载游戏窗口标题
                     game_title = config.get("game_title", "向僵尸开炮")
                     self.game_title_var.set(game_title)
+                    self.window_channel_var.set(
+                        normalize_window_channel(
+                            config.get("window_channel", WINDOW_CHANNEL_WECHAT)
+                        )
+                    )
                     # 加载模式
                     mode = config.get("mode", "环球")
                     if mode in ["环球", "主线", "深渊挑战", "元素试炼", "普通远征", "寰球征途"]:
@@ -5719,8 +5782,6 @@ class GameBotGUI:
                     # 加载匹配日志开关（默认关闭）
                     match_log_enabled = config.get("match_log_enabled", False)
                     self.match_log_var.set(match_log_enabled)
-                    # 加载征途现场取证开关（默认关闭，避免堆现场帧）
-                    self.zhentu_diag_var.set(config.get("zhentu_diag_enabled", False))
                     # 加载战斗次数
                     max_battle_count = config.get("max_battle_count", 0)
                     self.max_battle_count_var.set(max_battle_count)
@@ -5833,6 +5894,9 @@ class GameBotGUI:
             self.skill_presets[active] = self._collect_current_preset()
             config = {
                 "game_title": self.game_title_var.get(),
+                "window_channel": normalize_window_channel(
+                    self.window_channel_var.get()
+                ),
                 "mode": self.mode_var.get(),
                 "rich_mode": self.rich_mode_var.get(),
                 "friend_invite_enabled": self.friend_invite_var.get(),
@@ -5841,7 +5905,6 @@ class GameBotGUI:
                 "mainline_auto_next": self.mainline_auto_next_var.get(),
                 "background_mode": self.background_mode_var.get(),
                 "match_log_enabled": self.match_log_var.get(),
-                "zhentu_diag_enabled": self.zhentu_diag_var.get(),
                 "max_battle_count": self.max_battle_count_var.get(),
                 "battle_time": self.battle_time_var.get(),
                 "recruit_click_interval": self.recruit_interval_var.get(),
@@ -5866,15 +5929,35 @@ class GameBotGUI:
         for i in range(SKILL_ROW_BASE + PRIORITY_SLOT_COUNT + 5):
             self.root.grid_rowconfigure(i, minsize=40)
 
-        # 游戏标题
+        # 游戏标题 + 启动渠道（同名双窗时优先绑勾选渠道）
         ttk.Label(self.root, text="游戏窗口标题:").grid(
             row=0, column=0, padx=10, pady=5, sticky=tk.W
         )
+        title_col = ttk.Frame(self.root)
+        title_col.grid(row=0, column=1, padx=10, pady=5, sticky=tk.W)
         self.game_title_var = tk.StringVar(value="向僵尸开炮")
         self.game_title_entry = ttk.Entry(
-            self.root, textvariable=self.game_title_var, width=30
+            title_col, textvariable=self.game_title_var, width=30
         )
-        self.game_title_entry.grid(row=0, column=1, padx=10, pady=5, sticky=tk.W)
+        self.game_title_entry.pack(anchor=tk.W)
+        channel_row = ttk.Frame(title_col)
+        channel_row.pack(anchor=tk.W, pady=(4, 0))
+        ttk.Label(channel_row, text="启动渠道:").pack(side=tk.LEFT)
+        self.window_channel_var = tk.StringVar(value=WINDOW_CHANNEL_WECHAT)
+        self.window_channel_wechat = ttk.Radiobutton(
+            channel_row,
+            text="微信",
+            variable=self.window_channel_var,
+            value=WINDOW_CHANNEL_WECHAT,
+        )
+        self.window_channel_wechat.pack(side=tk.LEFT, padx=(6, 2))
+        self.window_channel_androws = ttk.Radiobutton(
+            channel_row,
+            text="应用宝",
+            variable=self.window_channel_var,
+            value=WINDOW_CHANNEL_ANDROWS,
+        )
+        self.window_channel_androws.pack(side=tk.LEFT, padx=2)
         lic_btns = ttk.Frame(self.root)
         lic_btns.grid(row=0, column=2, padx=4, pady=5, sticky=tk.E)
         ttk.Button(lic_btns, text="复制激活请求", command=self._copy_activation_request).pack(side=tk.LEFT, padx=2)
@@ -6008,17 +6091,6 @@ class GameBotGUI:
             variable=self.match_log_var,
         )
         self.match_log_check.grid(row=1, column=0, sticky=tk.W)
-
-        # 征途现场取证（排查用，默认关闭）：开启后判据落空会存现场帧 PNG，
-        # 每张约 0.86MB，长时间运行会堆出几百 MB，日常务必保持关闭。
-        # 与「匹配日志」同行右侧摆放，不新增行，避免窗口高度不够裁掉底部控件。
-        self.zhentu_diag_var = tk.BooleanVar(value=False)
-        self.zhentu_diag_check = ttk.Checkbutton(
-            run_opts,
-            text="征途现场取证（排查用，占磁盘）",
-            variable=self.zhentu_diag_var,
-        )
-        self.zhentu_diag_check.grid(row=1, column=1, sticky=tk.W, padx=(12, 0))
 
         self.exclude_ammo_var = tk.BooleanVar(value=False)
         self.exclude_ammo_check = ttk.Checkbutton(
@@ -6447,7 +6519,6 @@ class GameBotGUI:
                 self.background_mode_var.get(),
                 self.match_log_var.get(),
                 False,
-                self.zhentu_diag_var.get(),
                 self.recruit_interval_var.get(),
                 priority_derivatives,
                 exclude_ammo,
@@ -6458,6 +6529,7 @@ class GameBotGUI:
                 mainline_auto_next=(
                     bool(self.mainline_auto_next_var.get()) if mode == 1 else False
                 ),
+                window_channel=self.window_channel_var.get(),
             )
             self.bot.on_battle_count_changed = self._update_battle_count
             # 正确识别/点击依赖固定客户区尺寸，开始前必须先调整
@@ -6470,8 +6542,6 @@ class GameBotGUI:
                 return
             if self.match_log_var.get():
                 print("[匹配日志] 已开启：模板匹配分数将记录到 bot.log")
-            if self.zhentu_diag_var.get():
-                print("[征途诊断] 已开启：判据落空会存现场帧 PNG，较占磁盘，排查完请关闭")
             print(
                 f"[抢队] 点间隔 {self.recruit_interval_var.get():.2f}s，"
                 f"按新队伍出现统计抢中率"
@@ -6495,6 +6565,8 @@ class GameBotGUI:
 
             # 禁用所有参数控件
             self.game_title_entry.config(state=tk.DISABLED)
+            self.window_channel_wechat.config(state=tk.DISABLED)
+            self.window_channel_androws.config(state=tk.DISABLED)
             self.mode_combo.config(state=tk.DISABLED)
             for radio in (
                 self.rich_normal_radio,
@@ -6559,6 +6631,8 @@ class GameBotGUI:
 
         # 启用所有参数控件
         self.game_title_entry.config(state=tk.NORMAL)
+        self.window_channel_wechat.config(state=tk.NORMAL)
+        self.window_channel_androws.config(state=tk.NORMAL)
         self.mode_combo.config(state=tk.NORMAL)
         for radio in (
             self.rich_normal_radio,
@@ -6591,7 +6665,10 @@ class GameBotGUI:
         try:
             # 创建临时GameBot实例来调整窗口大小
             game_title = self.game_title_var.get()
-            temp_bot = GameBot(game_title=game_title)
+            temp_bot = GameBot(
+                game_title=game_title,
+                window_channel=self.window_channel_var.get(),
+            )
             if temp_bot.resize_game_window():
                 self.status_var.set("窗口大小已调整为542*1010")
             else:

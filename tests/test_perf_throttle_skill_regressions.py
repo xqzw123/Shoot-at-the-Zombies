@@ -3,7 +3,7 @@
 背景：main_loop 自身 while 空转、技能识别对每张卡穷举全量 SKILL_LIST，
 导致选技能慢、空闲 CPU 高。修复后须保持：
   - 外层循环顶部 sleep(0.1)，continue 路径也节流
-  - 战斗内层每轮 sleep(0.05)
+  - 战斗内层：门铃命中 sleep(BATTLE_BUSY_SLEEP=0.05)，空闲 BATTLE_IDLE_SLEEP=0.1
   - run_bot 不再套无效外层 sleep
   - _preferred_skill_slots 优先先扫、未识别再扫 SKILL_LIST
   - SKILL_MATCH_EARLY_STOP + 族内模板早停
@@ -46,10 +46,11 @@ class TestLoopThrottleSource(unittest.TestCase):
 
     def test_battle_inner_loop_has_sleep(self):
         src = _method_source("GameBot", "main_loop")
-        self.assertIn("time.sleep(0.05)", src)
-        # 紧挨战斗时间日志之后
+        self.assertIn("BATTLE_BUSY_SLEEP", src)
+        self.assertIn("BATTLE_IDLE_SLEEP", src)
+        # 紧挨战斗时间日志之后按分支 sleep
         log_pos = src.index("_last_battle_time_log")
-        sleep_pos = src.index("time.sleep(0.05)")
+        sleep_pos = src.index("time.sleep(battle_sleep)")
         self.assertGreater(sleep_pos, log_pos)
 
     def test_run_bot_no_misleading_outer_sleep(self):
