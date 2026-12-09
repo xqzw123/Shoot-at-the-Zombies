@@ -622,6 +622,11 @@ class GameBot:
         self._screenshot_bgr = None
         self._screenshot_time = 0
         self._screenshot_ttl = 0.1
+        # 匹配/OCR 耗时账本：供 [巡检] 对比改前改后（战斗内层为主）
+        self._match_stat_calls = 0
+        self._match_stat_ms = 0.0
+        self._ocr_stat_calls = 0
+        self._ocr_stat_ms = 0.0
 
         os.makedirs(self.screenshot_dir, exist_ok=True)
 
@@ -1176,8 +1181,10 @@ class GameBot:
         if t_h > i_h or t_w > i_w:
             return None
 
+        t0 = time.perf_counter()
         result = cv2.matchTemplate(img, template, cv2.TM_CCOEFF_NORMED)
         min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
+        self._note_match_cost(time.perf_counter() - t0)
 
         # 匹配诊断日志（节流）：命中 或 接近阈值时记录，避免逐帧刷屏
         if self.match_log_enabled:
@@ -1246,7 +1253,9 @@ class GameBot:
         if t_h > i_h or t_w > i_w:
             return []
 
+        t0 = time.perf_counter()
         result = cv2.matchTemplate(img, template, cv2.TM_CCOEFF_NORMED)
+        self._note_match_cost(time.perf_counter() - t0)
 
         locations = np.where(result >= threshold)
         matches = []
@@ -1655,9 +1664,20 @@ class GameBot:
     # 同 phase / 同族多模板：得分达到此值即早停，避免继续穷举
     SKILL_MATCH_EARLY_STOP = 0.92
     # 战斗内层：无弹窗降频；门铃命中后再加密（指标 2）
-    BATTLE_IDLE_SLEEP = 0.1
+    # idle 0.35：选技能/重连/返回会停在屏上，略降频不改功能语义，显著省 CPU
+    BATTLE_IDLE_SLEEP = 0.35
     BATTLE_BUSY_SLEEP = 0.05
     BATTLE_PATROL_LOG_INTERVAL = 60.0
+
+    def _note_match_cost(self, elapsed_s):
+        """累计一次 matchTemplate 耗时（find_template / ROI / find_all）。"""
+        self._match_stat_calls = getattr(self, "_match_stat_calls", 0) + 1
+        self._match_stat_ms = getattr(self, "_match_stat_ms", 0.0) + elapsed_s * 1000.0
+
+    def _note_ocr_cost(self, elapsed_s):
+        """累计一次 OCR 引擎调用耗时。"""
+        self._ocr_stat_calls = getattr(self, "_ocr_stat_calls", 0) + 1
+        self._ocr_stat_ms = getattr(self, "_ocr_stat_ms", 0.0) + elapsed_s * 1000.0
 
     def _match_templates_in_roi(self, img, cx, cy, templates, threshold=0.65,
                                 scale=None, half_w=65, half_h=80, min_tpl_side=0):
@@ -1702,8 +1722,10 @@ class GameBot:
                 continue
             if th > rh or tw > rw:
                 continue
+            t0 = time.perf_counter()
             res = cv2.matchTemplate(roi, tmpl, cv2.TM_CCOEFF_NORMED)
             score = float(cv2.minMaxLoc(res)[1])
+            self._note_match_cost(time.perf_counter() - t0)
             if score > best:
                 best = score
                 if best >= early:
@@ -1766,7 +1788,9 @@ class GameBot:
         if scale != 1.0:
             crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         try:
+            t0 = time.perf_counter()
             result, _ = engine(crop)
+            self._note_ocr_cost(time.perf_counter() - t0)
         except Exception as e:
             if self.match_log_enabled:
                 print(f"[OCR] 文本锚点识别失败: {e}")
@@ -1825,7 +1849,9 @@ class GameBot:
         try:
             self._skill_ocr_call_count = getattr(self, "_skill_ocr_call_count", 0) + 1
             big = cv2.resize(roi, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+            t0 = time.perf_counter()
             result, _ = engine(big)
+            self._note_ocr_cost(time.perf_counter() - t0)
             if not result:
                 return ""
             parts = [
@@ -1859,7 +1885,9 @@ class GameBot:
         try:
             # RapidOCR 接受 BGR ndarray；结果 [(box, text, score), ...]
             self._skill_ocr_call_count = getattr(self, "_skill_ocr_call_count", 0) + 1
+            t0 = time.perf_counter()
             result, _ = engine(roi)
+            self._note_ocr_cost(time.perf_counter() - t0)
             if not result:
                 return ""
             parts = []
@@ -2543,12 +2571,22 @@ class GameBot:
         else:
             st["idle"] += 1
         if now - st["t0"] >= self.BATTLE_PATROL_LOG_INTERVAL:
+            match_n = getattr(self, "_match_stat_calls", 0)
+            match_ms = getattr(self, "_match_stat_ms", 0.0)
+            ocr_n = getattr(self, "_ocr_stat_calls", 0)
+            ocr_ms = getattr(self, "_ocr_stat_ms", 0.0)
             print(
                 f"[巡检] battle {int(self.BATTLE_PATROL_LOG_INTERVAL)}s "
-                f"loops={st['loops']} full={st['full']} idle={st['idle']}"
+                f"loops={st['loops']} full={st['full']} idle={st['idle']} "
+                f"match_calls={match_n} match_ms={match_ms:.0f} "
+                f"ocr_calls={ocr_n} ocr_ms={ocr_ms:.0f}"
             )
             st["t0"] = now
             st["loops"] = st["full"] = st["idle"] = 0
+            self._match_stat_calls = 0
+            self._match_stat_ms = 0.0
+            self._ocr_stat_calls = 0
+            self._ocr_stat_ms = 0.0
 
     def find_click_dont_battle_return(self):
         """判断能否点击返回按钮"""

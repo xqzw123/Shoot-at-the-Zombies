@@ -30,7 +30,7 @@ def _method_source(class_name: str, method_name: str) -> str:
 class TestBattleThrottleConstants(unittest.TestCase):
     def test_idle_and_busy_sleep_constants(self):
         src = _source()
-        self.assertIn("BATTLE_IDLE_SLEEP = 0.1", src)
+        self.assertIn("BATTLE_IDLE_SLEEP = 0.35", src)
         self.assertIn("BATTLE_BUSY_SLEEP = 0.05", src)
 
 
@@ -81,8 +81,19 @@ class TestBattleInnerLoopSentinel(unittest.TestCase):
         self.assertIn("[巡检]", src)
         self.assertIn("full=", src)
         self.assertIn("idle=", src)
+        self.assertIn("match_calls=", src)
+        self.assertIn("match_ms=", src)
+        self.assertIn("ocr_calls=", src)
+        self.assertIn("ocr_ms=", src)
         loop_src = _method_source("GameBot", "main_loop")
         self.assertIn("_note_battle_patrol", loop_src)
+
+    def test_match_cost_helpers_exist(self):
+        src = _source()
+        self.assertIn("def _note_match_cost", src)
+        self.assertIn("def _note_ocr_cost", src)
+        find_src = _method_source("GameBot", "find_template")
+        self.assertIn("_note_match_cost", find_src)
 
 
 if __name__ == "__main__":

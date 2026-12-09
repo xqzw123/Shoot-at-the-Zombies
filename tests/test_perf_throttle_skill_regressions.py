@@ -3,7 +3,7 @@
 背景：main_loop 自身 while 空转、技能识别对每张卡穷举全量 SKILL_LIST，
 导致选技能慢、空闲 CPU 高。修复后须保持：
   - 外层循环顶部 sleep(0.1)，continue 路径也节流
-  - 战斗内层：门铃命中 sleep(BATTLE_BUSY_SLEEP=0.05)，空闲 BATTLE_IDLE_SLEEP=0.1
+  - 战斗内层：门铃命中 sleep(BATTLE_BUSY_SLEEP=0.05)，空闲 BATTLE_IDLE_SLEEP=0.35
   - run_bot 不再套无效外层 sleep
   - _preferred_skill_slots 优先先扫、未识别再扫 SKILL_LIST
   - SKILL_MATCH_EARLY_STOP + 族内模板早停
