@@ -612,6 +612,11 @@ class GameBot:
         self._recruit_fail = 0
         self.RECRUIT_RACE_SEC = 2.0
         self.RECRUIT_Y_BUCKET = 20
+        # 穷B：本局点过结算返回后置位。战后还在原房间时不要再空等房主。
+        # 初始 False：脚本启动时人已经在房间，仍旧等房主开局。
+        self._huanqiu_leave_after_clear = False
+        # 置位之后是否已经看见过环球房间。结算页刚点返回时房间模板还是假的，不能立刻清标记。
+        self._huanqiu_leave_seen_room = False
         self._preload_templates()
 
         self._screenshot_bgr = None
@@ -1435,7 +1440,7 @@ class GameBot:
                         break
                 if not in_recruitment:
                     print("未找到招募页面")
-                    break
+                    return False
             self.find_click_reconnection()
             for i in range(20):
                 if not self.running:
@@ -1456,11 +1461,11 @@ class GameBot:
                                 positions, interval=self.recruit_click_interval
                             )
                         if self._recruit_settle(self.find_in_huanqiu_team()):
-                            return
+                            return True
                     else:
                         self._recruit_prev_ys = set()
                         if self._recruit_settle(self.find_in_huanqiu_team()):
-                            return
+                            return True
                         leave_button = self.find_leave_button()
                         if leave_button:
                             if not self.find_in_huanqiu_team():
@@ -1477,6 +1482,7 @@ class GameBot:
                     if now - getattr(self, "_last_recruit_log", 0) >= 5:
                         self._last_recruit_log = now
                         print("查找环球按钮时出错")
+        return False
 
     def find_in_huanqiu_team(self):
         """是否在环球队伍"""
@@ -1484,6 +1490,49 @@ class GameBot:
         if huanqiu_team:
             return True
         return False
+
+    def _wait_huanqiu_host(self, seconds=30, step=0.4):
+        """刚进环球队后等房主开局。最多 seconds 秒，看到战斗或开始按钮、或停止即返回。"""
+        start = time.time()
+        deadline = start + seconds
+        while self.running and time.time() < deadline:
+            if self.find_battling():
+                break
+            if self.find_template("battle.png") or self.find_template("battle-1.png"):
+                break
+            remain = deadline - time.time()
+            if remain <= 0:
+                break
+            self._wait_render(min(step, remain))
+        return time.time() - start
+
+    def _huanqiu_poor_after_recruit(self, joined, in_room):
+        """穷B抢队之后：刚进队才等房主，战后原房间直接交给调用方离房。
+
+        返回 (等待秒数, 是否走了等房主)。
+        """
+        waited, did_wait = 0.0, False
+        if joined:
+            # 刚抢进队必须先清战后离房标记，否则打完再抢到的新队也会被马上退出。
+            self._huanqiu_leave_after_clear = False
+            self._huanqiu_leave_seen_room = False
+            waited = self._wait_huanqiu_host()
+            did_wait = True
+        elif in_room and self._huanqiu_leave_after_clear:
+            # 战后还在原房间：不等。调用方在没有开始按钮时点 return-1。
+            self._huanqiu_leave_seen_room = True
+        elif not in_room:
+            # 看见过战后房间之后，模板变为假才算离开。
+            # 离开确认框还在时保留标记，盖住「这轮 return-1、下轮 find_click_sure」。
+            # 结算页刚点返回、还没回到房间时也不清。
+            if self._huanqiu_leave_seen_room and not self.find_template("sure.png"):
+                self._huanqiu_leave_after_clear = False
+                self._huanqiu_leave_seen_room = False
+        else:
+            # 标记初始为假：脚本启动时人已经在房间，仍等房主开局。
+            waited = self._wait_huanqiu_host()
+            did_wait = True
+        return waited, did_wait
 
     def find_team_full(self):
         """环球队伍是否已满员：出现「关卡人数已满」横幅（好友已进房）。"""
@@ -2538,6 +2587,11 @@ class GameBot:
             # 互环：通关返回 = 本局结束，翻转到下一局角色
             self._mutual_on_battle_finished()
 
+            if self.mode == 0 and self.rich_mode == 1:
+                # 穷B结算点返回后会回到原房间。标记盖住随后离房
+                # （这轮 return-1，下轮开头 find_click_sure），避免再空等房主。
+                self._huanqiu_leave_after_clear = True
+                self._huanqiu_leave_seen_room = False
             self.click(*return_button)
             print(f"战斗次数: {self.battle_count}")
             time.sleep(0.1)
@@ -5417,13 +5471,16 @@ class GameBot:
             if self.mode == 0:
                 # 穷B消费模式
                 if self.rich_mode == 1:
-                    # 先找是不是在招募中
-                    self.find_click_recruitment()
-                    # 是否在环球队伍 等30秒（房主开局）
+                    # True=本轮刚抢进队；False=没进队（含战后还在原房间）
+                    joined = self.find_click_recruitment() is True
                     in_huanqiu_team = self.find_in_huanqiu_team()
-                    if in_huanqiu_team:
-                        time.sleep(30)
-                    # 先确定位置
+                    _, did_wait = self._huanqiu_poor_after_recruit(
+                        joined, in_huanqiu_team
+                    )
+                    # 等房主期间已经开打：不要点 return-1（历练大厅也能匹配到约 0.93）
+                    if not self.running or (did_wait and self.find_battling()):
+                        continue
+                    # 先确定位置。没有开始按钮才点离开，离房后不无条件点。
                     start_button = self.find_click_start_button()
                     if not start_button:
                         # 不打远征
