@@ -1732,6 +1732,95 @@ class GameBot:
                     break
         return best if best >= threshold else 0.0
 
+    # 诊断开关：最终决策帧出现 rank=999（所有模板都低于 0.65）时，存卡位 ROI
+    # 并打印各家族未截断的原始最高分。score 被阈值压成 0.00 之后，无法区分
+    # 「图标没翻开（全模板 0.2~0.4）」与「差一点点到阈值（0.64）」，必须看原始分布。
+    SKILL_UNRECOGNIZED_DIAG = True
+
+    def _diag_unrecognized_slot(self, img, slot, cx, cy, scale=None,
+                                half_w=95, half_h=115, min_tpl_side=0):
+        """rank=999 取证：存卡位 ROI + 打印各家族未截断的原始最高分，返回 rows。
+
+        刻意不复用 `_match_templates_in_roi`：那条路径带 0.65 阈值截断和 0.92
+        早停，会把真实分数分布抹平。模板缩放与缓存 key 与之保持一致，避免重复读盘。
+        只在最终决策帧（do_capture=True）对未识别卡位调用，不影响翻牌等待帧。
+        诊断耗时不计入 `_note_match_cost`，以免污染 [巡检] 的 match 账本对比。
+        """
+        try:
+            if img is None or not hasattr(img, "shape"):
+                print(f"[选技能] 卡{slot} 未识别诊断跳过：截图不可用")
+                return None
+            if scale is None:
+                scale = self.SKILL_TPL_SCALE
+            h_img, w_img = img.shape[:2]
+            x1, y1 = max(0, cx - half_w), max(0, cy - half_h)
+            x2, y2 = min(w_img, cx + half_w), min(h_img, cy + half_h)
+            roi = img[y1:y2, x1:x2]
+            if roi.size == 0:
+                print(
+                    f"[选技能] 卡{slot} 未识别诊断: ROI 为空 "
+                    f"(cx={cx},cy={cy},half={half_w}x{half_h},img={w_img}x{h_img})"
+                )
+                return None
+            shot_dir = getattr(self, "screenshot_dir", "screenshots")
+            os.makedirs(shot_dir, exist_ok=True)
+            path = os.path.join(
+                shot_dir, f"skill-unrecognized-slot{slot}-{int(time.time())}.png"
+            )
+            cv2.imwrite(path, roi)
+
+            t0 = time.perf_counter()
+            rh, rw = roi.shape[:2]
+            rows = []
+            skipped_small = skipped_big = 0
+            for skill in SKILL_LIST:
+                best, best_tpl = 0.0, ""
+                for name in skill["template"]:
+                    if not name:
+                        continue
+                    if not name.endswith(".png"):
+                        name = f"{name}.png"
+                    cache_key = f"scaled:{scale}:{name}"
+                    tmpl = self.template_cache.get(cache_key)
+                    if tmpl is None:
+                        raw = cv2.imread(os.path.join(self.template_dir, name))
+                        if raw is None:
+                            continue
+                        tmpl = cv2.resize(
+                            raw, None, fx=scale, fy=scale,
+                            interpolation=cv2.INTER_AREA,
+                        )
+                        self.template_cache[cache_key] = tmpl
+                    th, tw = tmpl.shape[:2]
+                    if min(th, tw) < min_tpl_side:
+                        skipped_small += 1
+                        continue
+                    if th > rh or tw > rw:
+                        skipped_big += 1
+                        continue
+                    res = cv2.matchTemplate(roi, tmpl, cv2.TM_CCOEFF_NORMED)
+                    score = float(cv2.minMaxLoc(res)[1])
+                    if score > best:
+                        best, best_tpl = score, name
+                rows.append((best, skill["name"], best_tpl))
+            rows.sort(reverse=True)
+            ms = (time.perf_counter() - t0) * 1000.0
+            top = ", ".join(
+                f"{name}={best:.3f}({tpl})" for best, name, tpl in rows[:5]
+            )
+            print(
+                f"[选技能] 卡{slot} 未识别诊断: ROI=({x1},{y1})-({x2},{y2}) "
+                f"{rw}x{rh} 中心=({cx},{cy}) scale={scale} "
+                f"half={half_w}x{half_h} min_tpl_side={min_tpl_side} "
+                f"跳过(过小)={skipped_small} 跳过(超ROI)={skipped_big} 耗时={ms:.0f}ms"
+            )
+            print(f"[选技能] 卡{slot} 原始分Top5(阈值0.65): {top}")
+            print(f"[选技能] 卡{slot} 诊断截图: {path}")
+            return rows
+        except Exception as e:
+            print(f"[选技能] 卡{slot} 未识别诊断失败: {e}")
+            return None
+
     def _need_skill_ocr(self):
         """仅在配置了偏好衍生 / 排除元素弹药 / 采集截图时才跑 OCR。"""
         if self.exclude_element_ammo or self.skill_capture_enabled:
@@ -2029,7 +2118,8 @@ class GameBot:
         同族非偏好衍生仍保留该大类优先级（derivative_rank=3），不会掉到后面大类之后。
         开启「排除元素弹药」时，枪械族且 OCR 含该名的卡直接剔除。
 
-        性能：Phase1 只扫优先技能；未识别才 Phase2 扫 SKILL_LIST。
+        性能：Phase1 扫优先技能 + Phase2 扫全量 SKILL_LIST，两趟都跑后取最高分
+        （不能只在 Phase1 未识别时兜底，否则不在优先列表的大类会被蹭分误判）。
         同 phase 内得分 ≥ SKILL_MATCH_EARLY_STOP 则早停。
         OCR 懒触发：仅 `_slots_needing_skill_ocr` 指出的卡位才读字。
         icon_detail: 翻牌阶段已算出的 detail，传入则跳过模板匹配、只补必要 OCR。
@@ -2039,7 +2129,7 @@ class GameBot:
         use_derivative_name: 读卡顶标题栏的衍生技能名（3选1/4选2 均可；ROI 按布局传）。
         derivative_roi: 可选 (half_w, top, bottom)，4选2 等小卡用更紧的标题栏。
         """
-        # 两段匹配：Phase1 只扫优先技能；未识别才 Phase2 扫全量 SKILL_LIST。
+        # 两段匹配：Phase1 扫优先技能，Phase2 扫全量 SKILL_LIST，两者都跑后取最高分。
         # rank 语义不变：优先列表下标在前，随后才是 SKILL_LIST。
         prio_groups, prio_names = [], []
         for templates in self.priority_skills:
@@ -2091,9 +2181,18 @@ class GameBot:
                 if prio_groups:
                     rank, score, best_name = _best_in_phase(
                         cx, cy, prio_groups, prio_names, 0)
-                if rank >= 999 and full_groups:
-                    rank, score, best_name = _best_in_phase(
+                # Phase2 必须无条件执行，不能只在 Phase1 未识别时兜底。
+                # 实证（2026-12-09 元素试炼 4选2）：冰筑龙体不在优先列表，
+                # 枪械模板 skill-qx-2.png 在「冰锥震荡」图标上蹭到 0.7648 ≥阈值，
+                # Phase1 即认定枪械并短路；全量表里 skill-bzlt.png 的 0.9862
+                # 根本没机会参与比较 → 冰筑龙体被永久误判成枪械。
+                # 代价：选技能帧 35ms→112ms（3.16x）。该路径只在门铃命中
+                # (有弹窗)时跑，走 BATTLE_BUSY_SLEEP，与 BATTLE_IDLE_SLEEP 降频无关。
+                if full_groups:
+                    p2_rank, p2_score, p2_name = _best_in_phase(
                         cx, cy, full_groups, full_names, n_prio)
+                    if p2_score > score:
+                        rank, score, best_name = p2_rank, p2_score, p2_name
                 icon_rows.append((slot, cx, cy, rank, score, best_name))
 
         ocr_slots = frozenset()
@@ -2124,6 +2223,16 @@ class GameBot:
                 if guess:
                     rank = self._rank_of_family(guess, group_names)
                     best_name = guess
+
+            # 诊断（方案B）：最终决策帧仍未识别 → 存该卡位 ROI + 打印各家族
+            # 未截断的原始最高分。score 被 0.65 阈值压成 0.00 后无法区分
+            # 「图标没翻开」与「差一点点到阈值」，必须拿到原始分布才能定位。
+            # 只在 do_capture（最终决策帧）触发，翻牌等待帧不跑，不拖慢时序。
+            if (rank >= 999 and do_capture and img is not None
+                    and self.SKILL_UNRECOGNIZED_DIAG):
+                self._diag_unrecognized_slot(
+                    img, slot, cx, cy, scale=scale,
+                    half_w=half_w, half_h=half_h, min_tpl_side=min_tpl_side)
 
             if self._is_excluded_skill_card(best_name, card_name):
                 excluded.append(slot)
