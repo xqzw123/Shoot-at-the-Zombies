@@ -11,7 +11,7 @@
   2. 必须绕过 0.65 阈值与 0.92 早停，返回各家族原始最高分
   3. 必须保存该卡位 ROI 截图
   4. 不得改变排序结果 / detail（纯观测）
-  5. 可用 SKILL_UNRECOGNIZED_DIAG=False 关闭
+  5. 默认 SKILL_UNRECOGNIZED_DIAG=False；显式 True 或 match_log 可开
 """
 from __future__ import annotations
 
@@ -87,6 +87,22 @@ class TestUnrecognizedDiagTrigger(unittest.TestCase):
 
     def test_disabled_by_flag(self):
         self.assertEqual(self._run(do_capture=True, diag_flag=False), [])
+
+    def test_default_class_flag_is_false(self):
+        import game_bot
+
+        self.assertIs(game_bot.GameBot.SKILL_UNRECOGNIZED_DIAG, False)
+
+    def test_match_log_enables_diag_when_flag_off(self):
+        bot = _bot(self.tmp, SKILL_UNRECOGNIZED_DIAG=False, match_log_enabled=True)
+        calls = []
+        bot._diag_unrecognized_slot = lambda *a, **k: calls.append(a[1] if len(a) > 1 else 0)
+        bot._match_templates_in_roi = lambda *a, **k: 0.0
+        bot._preferred_skill_slots(
+            img=object(), client_centers=[(100, 200)],
+            return_detail=True, use_ocr=False, do_capture=True,
+        )
+        self.assertEqual(calls, [0])
 
     def test_not_triggered_when_recognized(self):
         bot = _bot(self.tmp)

@@ -211,6 +211,107 @@ class TestPickOneReuseSource(unittest.TestCase):
         self.assertIn("ocr=", src)
         self.assertIn("_skill_ocr_call_count", src)
 
+    def test_pick_one_flip_sticky_source(self):
+        """翻牌高分卡位粘滞，避免每帧 Phase1+2 重扫。"""
+        src = _method_source("find_click_skill_pick_one")
+        self.assertIn("sticky", src)
+        self.assertIn("sticky_detail", src)
+        slots_src = _method_source("_preferred_skill_slots")
+        self.assertIn("sticky_detail", slots_src)
+
+
+class TestSkillSpikeOpts(unittest.TestCase):
+    def test_unrecognized_diag_default_off(self):
+        import game_bot
+
+        self.assertIs(game_bot.GameBot.SKILL_UNRECOGNIZED_DIAG, False)
+
+    def test_known_family_skips_effect_ocr_fallback(self):
+        """大类已识别、仅为偏好细分：卡顶失败不得再跑效果描述 OCR。"""
+        bot = _bot()
+        name_calls = []
+
+        def fake_deriv(img, cx, cy, half_w=70, top=-145, bottom=-95):
+            bot._skill_ocr_call_count += 1
+            return ""
+
+        def fake_name(img, cx, cy, half_w=70, top=35, bottom=105):
+            name_calls.append(int(cx))
+            bot._skill_ocr_call_count += 1
+            return "不该读到"
+
+        bot._ocr_card_derivative = fake_deriv
+        bot._ocr_card_name = fake_name
+        icon_detail = _detail(
+            (0, 0, 0.95, "空投轰炸"),
+            (1, 0, 0.90, "空投轰炸"),
+            (2, 1, 0.93, "电极柱"),
+        )
+        ordered, detail = bot._preferred_skill_slots(
+            img=object(),
+            client_centers=[(100, 200), (200, 200), (300, 200)],
+            return_detail=True,
+            use_ocr=True,
+            use_derivative_name=True,
+            icon_detail=icon_detail,
+        )
+        self.assertEqual(name_calls, [], "已知大类不得回退效果描述 OCR")
+        self.assertEqual(bot._skill_ocr_call_count, 2)
+        self.assertEqual(sorted(ordered[:2]), [0, 1])
+
+    def test_unrecognized_still_allows_effect_ocr_fallback(self):
+        bot = _bot()
+        name_calls = []
+
+        def fake_deriv(img, cx, cy, half_w=70, top=-145, bottom=-95):
+            bot._skill_ocr_call_count += 1
+            return ""
+
+        def fake_name(img, cx, cy, half_w=70, top=35, bottom=105):
+            name_calls.append(1)
+            bot._skill_ocr_call_count += 1
+            return "急剧膨胀"
+
+        bot._ocr_card_derivative = fake_deriv
+        bot._ocr_card_name = fake_name
+        icon_detail = _detail(
+            (0, 999, 0.0, "未识别"),
+            (1, 1, 0.93, "电极柱"),
+            (2, 3, 0.91, "温压弹"),
+        )
+        ordered, detail = bot._preferred_skill_slots(
+            img=object(),
+            client_centers=[(100, 200), (200, 200), (300, 200)],
+            return_detail=True,
+            use_ocr=True,
+            use_derivative_name=True,
+            icon_detail=icon_detail,
+        )
+        self.assertEqual(name_calls, [1])
+        self.assertEqual(detail[0][1] < 999 or "时空裂隙" in detail[0][3], True)
+
+    def test_sticky_detail_skips_rematch_for_high_score_slots(self):
+        bot = _bot()
+        match_slots = []
+
+        def fake_match(img, cx, cy, templates, threshold=0.65, scale=None,
+                       half_w=65, half_h=80, min_tpl_side=0):
+            match_slots.append(int(cx))
+            return 0.95
+
+        bot._match_templates_in_roi = fake_match
+        sticky = _detail((0, 0, 0.96, "空投轰炸"))
+        bot._preferred_skill_slots(
+            img=object(),
+            client_centers=[(100, 200), (200, 200), (300, 200)],
+            use_ocr=False,
+            sticky_detail=sticky,
+        )
+        # 卡位0 中心 100 不应再进匹配
+        self.assertNotIn(100, match_slots)
+        self.assertIn(200, match_slots)
+        self.assertIn(300, match_slots)
+
 
 if __name__ == "__main__":
     unittest.main()

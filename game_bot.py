@@ -1814,7 +1814,8 @@ class GameBot:
     # 诊断开关：最终决策帧出现 rank=999（所有模板都低于 0.65）时，存卡位 ROI
     # 并打印各家族未截断的原始最高分。score 被阈值压成 0.00 之后，无法区分
     # 「图标没翻开（全模板 0.2~0.4）」与「差一点点到阈值（0.64）」，必须看原始分布。
-    SKILL_UNRECOGNIZED_DIAG = True
+    # 默认关：生产态不跑全表诊断；match_log 或显式置 True 时开启。
+    SKILL_UNRECOGNIZED_DIAG = False
 
     def _diag_unrecognized_slot(self, img, slot, cx, cy, scale=None,
                                 half_w=95, half_h=115, min_tpl_side=0):
@@ -2190,7 +2191,8 @@ class GameBot:
     def _preferred_skill_slots(self, img, client_centers, scale=None,
                                return_detail=False, roi_half=None, min_tpl_side=60,
                                use_ocr=None, do_capture=False, use_derivative_name=False,
-                               derivative_roi=None, icon_detail=None):
+                               derivative_roi=None, icon_detail=None,
+                               sticky_detail=None):
         """全模式共用：按 优先技能 → 同族偏好衍生 → SKILL_LIST → 左到右 排序。
 
         图标只认大类；OCR 认卡名后，在同一 family_rank 内用衍生偏好细分。
@@ -2202,6 +2204,7 @@ class GameBot:
         同 phase 内得分 ≥ SKILL_MATCH_EARLY_STOP 则早停。
         OCR 懒触发：仅 `_slots_needing_skill_ocr` 指出的卡位才读字。
         icon_detail: 翻牌阶段已算出的 detail，传入则跳过模板匹配、只补必要 OCR。
+        sticky_detail: 翻牌帧高分粘滞；仅复用所列卡位，其余仍跑 Phase1+2。
 
         use_ocr: None=按配置自动；翻牌等待帧传 False，最终决策帧传 True。
         do_capture: 仅最终决策时 True，避免每帧存图。
@@ -2239,7 +2242,7 @@ class GameBot:
                         break
             return rank, score, best_name
 
-        # 图标阶段：复用翻牌 detail，或现场两段匹配
+        # 图标阶段：复用翻牌 detail，或现场两段匹配（可粘滞部分卡位）
         icon_rows = []  # (slot, cx, cy, rank, score, best_name)
         if icon_detail is not None:
             by_slot = {int(d[0]): d for d in icon_detail}
@@ -2255,7 +2258,21 @@ class GameBot:
                     rank, score, best_name = 999, 0.0, "未识别"
                 icon_rows.append((slot, cx, cy, rank, score, best_name))
         else:
+            sticky_map = {}
+            if sticky_detail:
+                sticky_map = {int(d[0]): d for d in sticky_detail}
             for slot, (cx, cy) in enumerate(client_centers):
+                stuck = sticky_map.get(slot)
+                if (
+                    stuck is not None
+                    and int(stuck[1]) < 999
+                    and float(stuck[2]) >= early
+                ):
+                    best_name = self._family_label_from_detail(stuck[3]) or "未识别"
+                    icon_rows.append(
+                        (slot, cx, cy, int(stuck[1]), float(stuck[2]), best_name)
+                    )
+                    continue
                 rank, score, best_name = 999, 0.0, "未识别"
                 if prio_groups:
                     rank, score, best_name = _best_in_phase(
@@ -2286,7 +2303,7 @@ class GameBot:
         for slot, cx, cy, rank, score, best_name in icon_rows:
             card_name = ""
             if slot in ocr_slots:
-                # 卡顶标题栏是衍生技能名；读不到再回退效果描述。
+                # 卡顶标题栏是衍生技能名。
                 if use_derivative_name:
                     if derivative_roi:
                         d_hw, d_top, d_bot = derivative_roi
@@ -2294,7 +2311,15 @@ class GameBot:
                             img, cx, cy, half_w=d_hw, top=d_top, bottom=d_bot)
                     else:
                         card_name = self._ocr_card_derivative(img, cx, cy)
-                if not card_name:
+                    # 大类已识别、仅为偏好细分：卡顶失败不跑效果描述二次 OCR。
+                    # 未识别（反查大类）或排除弹药需读名时仍回退。
+                    allow_effect_fallback = (
+                        rank >= 999
+                        or (self.exclude_element_ammo and best_name == "枪械")
+                    )
+                    if not card_name and allow_effect_fallback:
+                        card_name = self._ocr_card_name(img, cx, cy)
+                elif not card_name:
                     card_name = self._ocr_card_name(img, cx, cy)
             # 兜底：图标未翻开但标题可读 → OCR 反查大类
             if rank >= 999 and card_name:
@@ -2303,12 +2328,10 @@ class GameBot:
                     rank = self._rank_of_family(guess, group_names)
                     best_name = guess
 
-            # 诊断（方案B）：最终决策帧仍未识别 → 存该卡位 ROI + 打印各家族
-            # 未截断的原始最高分。score 被 0.65 阈值压成 0.00 后无法区分
-            # 「图标没翻开」与「差一点点到阈值」，必须拿到原始分布才能定位。
-            # 只在 do_capture（最终决策帧）触发，翻牌等待帧不跑，不拖慢时序。
-            if (rank >= 999 and do_capture and img is not None
-                    and self.SKILL_UNRECOGNIZED_DIAG):
+            # 诊断：最终决策帧仍未识别 → 存 ROI + 原始分。默认关；
+            # match_log 或显式 SKILL_UNRECOGNIZED_DIAG 时开启。
+            diag_on = self.SKILL_UNRECOGNIZED_DIAG or self.match_log_enabled
+            if (rank >= 999 and do_capture and img is not None and diag_on):
                 self._diag_unrecognized_slot(
                     img, slot, cx, cy, scale=scale,
                     half_w=half_w, half_h=half_h, min_tpl_side=min_tpl_side)
@@ -2585,10 +2608,12 @@ class GameBot:
         t0 = time.monotonic()
         deadline = t0 + max_wait
         preferred, detail = [], []
+        sticky = {}
         img = None
         ax = ay = 0
         icon_centers = []
         click_centers = []
+        early = self.SKILL_MATCH_EARLY_STOP
         for attempt in range(max_frames):
             # 预算不够再抓一帧时直接用上一帧的识别结果，避免总时长越过 max_wait
             if attempt and time.monotonic() + self.PICK_ONE_FRAME_BUDGET > deadline:
@@ -2602,12 +2627,19 @@ class GameBot:
             ax, ay = client_anchor
             icon_centers = [(ax + dx, ay + dy) for dx, dy in offsets]
             click_centers = [(ax + dx, ay + dy) for dx, dy in self._card_offsets_3_click()]
-            # 翻牌等待只跑图标匹配；OCR 留到凑齐/超时后的最终决策帧，避免拖慢翻牌。
+            # 翻牌等待只跑图标匹配；高分卡位粘滞，少做 Phase1+2 重扫。
+            # OCR 留到凑齐/超时后的最终决策帧，避免拖慢翻牌。
+            sticky_detail = list(sticky.values()) if sticky else None
             preferred, detail = self._preferred_skill_slots(
                 img, icon_centers, scale=self.SKILL_TPL_SCALE_PICK_ONE,
                 return_detail=True, roi_half=roi_half, min_tpl_side=min_tpl_side,
                 use_ocr=False, do_capture=False,
+                sticky_detail=sticky_detail,
             )
+            for d in detail:
+                slot, rank, score = int(d[0]), int(d[1]), float(d[2])
+                if rank < 999 and score >= early:
+                    sticky[slot] = d
             any_hit = [d for d in detail if d[1] < 999]
             hit_count = len(any_hit)
             icon_hits = max(icon_hits, hit_count)
