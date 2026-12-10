@@ -550,6 +550,8 @@ class GameBot:
         self.element_no_chance_logged = False
         # 次数耗尽需连续N次确认"在详情页但挑战按钮点不动"，防单次误判提前退出
         self.element_no_chance_streak = 0
+        # 待战斗中连续点「开始游戏」仍停在弹窗 = 无次数；满阈值则停脚本
+        self.element_start_click_streak = 0
         # 元素试炼"待战斗"状态：点"挑战"进入，选技能/战斗/结算期间一律不导航。
         # 结算页只有约10秒窗口，靠状态+每轮高频检测"下一关"按钮接手，不用死等。
         self.element_pending_battle = False
@@ -5468,6 +5470,7 @@ class GameBot:
                     if self.element_after_next:
                         self.element_after_next = False  # 已确认进入新一局
                     self.element_pending_since = time.time()
+                    self.element_start_click_streak = 0  # 已进局
                     continue
                 # 1) 结算页最优先：只有约10秒窗口，且背景战斗画面有选技能残留模板
                 #    (实测0.70)，若先判选技能会在结算页误点、耗尽窗口。故先找"下一关"。
@@ -5476,6 +5479,7 @@ class GameBot:
                     self.element_pending_battle = True
                     self.element_after_next = True
                     self.element_pending_since = time.time()
+                    self.element_start_click_streak = 0
                     self.battle_count += 1
                     if self.on_battle_count_changed:
                         self.on_battle_count_changed(self.battle_count)
@@ -5502,6 +5506,7 @@ class GameBot:
                     if self.element_after_next:
                         self.element_after_next = False  # 已进入新一局的战斗
                     self.element_pending_since = time.time()
+                    self.element_start_click_streak = 0  # 已真正进战斗
                     continue
 
                 # 3) 待战斗状态：选技能/战斗/倒计时/结算期间一律不导航。
@@ -5509,8 +5514,22 @@ class GameBot:
                     # 点"挑战"后会弹"开始游戏"确认框（本分支会先于第4步执行，
                     # 若不在这里处理，下面的 continue 会让第4步永远轮不到 -> 卡死）。
                     if self.find_click_element_start():
-                        print("[元素] 待战斗中点开始游戏，进入战斗")
+                        self.element_start_click_streak += 1
+                        print(
+                            f"[元素] 待战斗中点开始游戏，进入战斗"
+                            f"（连续 {self.element_start_click_streak} 次）"
+                        )
                         self.element_after_next = False  # 已进入新一局
+                        # 次数用尽时弹窗不消、点了进不了战斗 → 同一句日志会刷屏。
+                        if self.element_start_click_streak >= 3:
+                            if not self.element_no_chance_logged:
+                                print(
+                                    f"[元素] 连续点开始游戏无效，剩余次数已用完，"
+                                    f"共完成 {self.element_count} 轮，脚本停止"
+                                )
+                                self.element_no_chance_logged = True
+                            self.running = False
+                            break
                         continue
                     # 已回到核心试炼详情页 -> 本轮结束，清状态继续走下面步骤5点挑战
                     # 用低阈值：次数用完时按钮变灰也能识别，交给步骤5判定停止
@@ -5518,6 +5537,7 @@ class GameBot:
                         self.element_pending_battle = False
                         self.element_after_next = False
                         self.element_scroll_count = 0
+                        self.element_start_click_streak = 0
                     elif self.element_after_next:
                         # 结算页点"下一关"后：游戏直接进入下一局，不经过详情页/
                         # 开始弹窗。此时任何页面都可能正在加载，绝不能掉进导航。
@@ -5538,6 +5558,7 @@ class GameBot:
                 if self.find_click_element_start():
                     self.element_pending_battle = True
                     self.element_pending_since = time.time()
+                    self.element_start_click_streak = 1
                     continue
 
                 # 4.5) 详情页「扫荡」= 满层：不点扫荡，记耗尽后返回塔页打其他亮塔。
@@ -5566,6 +5587,7 @@ class GameBot:
                         self.element_pending_battle = True
                         self.element_pending_since = time.time()
                         self.element_no_chance_streak = 0
+                        self.element_start_click_streak = 0
                     else:
                         # 挑战按钮变灰 = 本塔次数用完 → 返回换其他亮塔（不再直接停）。
                         self.element_no_chance_streak += 1

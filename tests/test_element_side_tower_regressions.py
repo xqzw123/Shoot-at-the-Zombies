@@ -183,6 +183,19 @@ class TestElementSpeedclearAndStop(unittest.TestCase):
         side_src = _method_source("GameBot", "find_click_element_side_tower")
         self.assertIn("element_side_done", side_src)
 
+    def test_mode5_repeated_start_clicks_means_no_chance_stop(self):
+        """待战斗中连续点「开始游戏」无效 = 次数用完，应停止而非空转。"""
+        src = _method_source("GameBot", "main_loop")
+        start = src.index("元素试炼模式")
+        end = src.index("点击领取", start)
+        block = src[start:end]
+        self.assertIn("element_start_click_streak", block)
+        idx = block.index("待战斗中点开始游戏")
+        region = block[idx : idx + 900]
+        self.assertIn("element_start_click_streak", region)
+        self.assertIn("running = False", region)
+        self.assertIn("连续点开始游戏无效", region)
+
 
 if __name__ == "__main__":
     unittest.main()
