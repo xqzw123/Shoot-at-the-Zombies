@@ -282,12 +282,12 @@ class TestInstallTrial(LicensingTestCase):
         self.assertTrue(state.get("is_trial"))
         self.assertEqual(state["order"], "TRIAL")
         self.assertEqual(state["token"], "")
-        self.assertEqual(state["trial_duration_seconds"], 2 * 86400)
+        self.assertEqual(state["trial_duration_seconds"], 3 * 86400)
         self.assertIn("试用中", license_core.expiry_text())
 
-    def test_trial_expires_after_two_days(self):
+    def test_trial_expires_after_three_days(self):
         self.assertTrue(license_core.check_license(strict_time=True)[0])
-        self.advance(2 * 86400 + 1)
+        self.advance(3 * 86400 + 1)
         ok, reason = license_core.check_license(strict_time=True)
         self.assertFalse(ok)
         self.assertIn("到期", reason)
@@ -307,7 +307,7 @@ class TestInstallTrial(LicensingTestCase):
 
     def test_activate_timed_stacks_remaining_trial(self):
         self.assertTrue(license_core.check_license(strict_time=True)[0])
-        self.advance(1 * 86400)  # 试用还剩 1 天
+        self.advance(2 * 86400)  # 3 天试用还剩 1 天
         token = self.issue(typ="timed", days=7)
         ok, _, reason = self.activate(token)
         self.assertTrue(ok, reason)
@@ -321,7 +321,7 @@ class TestInstallTrial(LicensingTestCase):
 
     def test_activate_after_trial_expiry_has_no_bonus(self):
         self.assertTrue(license_core.check_license(strict_time=True)[0])
-        self.advance(2 * 86400 + 1)
+        self.advance(3 * 86400 + 1)
         token = self.issue(typ="timed", days=7)
         ok, _, reason = self.activate(token)
         self.assertTrue(ok, reason)

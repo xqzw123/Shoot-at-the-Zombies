@@ -34,7 +34,7 @@ USAGE_SKEW_TOLERANCE = 3600      # 累计运行时长相对日历时长的允许
 _USED_SECONDS_ROLLBACK = "系统时间异常回拨，请校准时间后重试"
 MIN_IAT_SKEW = 3600              # 作者端/客户端都用 NTP，容差收敛为 1 小时
 TRIAL_ORDER = "TRIAL"
-TRIAL_DURATION_SECONDS = 2 * 86400
+TRIAL_DURATION_SECONDS = 3 * 86400
 _MAX_INT = 2 ** 63 - 1
 
 _PUBLIC_KEY_OVERRIDE = None
@@ -581,7 +581,7 @@ def check_license(strict_time: bool = False) -> tuple[bool, str]:
     高水位只在交叉校验通过时写：NTP 全断且本地时钟被调快 40 天时，
     绝不能把污染值持久化，否则诚实 NTP 恢复后客户会被永久锁死。
 
-    无授权状态时自动开启 2 天本地试用（写入双副本）；试用尽后再弹激活窗。
+    无授权状态时自动开启 3 天本地试用（写入双副本）；试用尽后再弹激活窗。
     """
     scan_revocations()
     outcome = {"result": (False, "尚未激活")}

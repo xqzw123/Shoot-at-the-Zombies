@@ -560,6 +560,10 @@ class GameBot:
         # 历练大厅下滑计数：元素试炼在最底部，需连续下滑多次才露出，
         # 期间不依赖易滚出屏幕的深渊标题判断，避免中途被误判回首页反复重导。
         self.element_scroll_count = 0
+        # 主塔扫荡/次数用完后转副塔：core_done 后只点亮副塔；side_done 记已耗尽的槽位。
+        self.element_core_done = False
+        self.element_side_done = set()
+        self.element_current_side = None  # None=核心塔；int=副塔槽位下标
 
         # 前台压制：记录用户最近使用的前台窗口，游戏抢前台时立即压回
         self._last_foreground = None
@@ -3755,8 +3759,10 @@ class GameBot:
     # 导航路径: 首页 -> 基地 -> 历练大厅 ->(下滑到底) 元素试炼"挑战"
     #           -> 元素试炼塔页 -> 点核心塔 -> 核心试炼详情页
     #           -> "挑战" -> "开始游戏"弹窗 -> 战斗(选技能) -> 结算页
-    #           -> "下一关" -> 回核心试炼详情页(层数+1/次数-1) -> 循环
-    # 每天10次机会，次数用完即停，绝不自动点"+"。
+    #           -> "下一关" -> 回详情页(层数+1/次数-1) -> 循环
+    # 核心出现「扫荡」或次数用完：不点扫荡，返回塔页只打亮副塔；
+    # 副塔有「速通」先点，关「恭喜获得」后再挑战；亮塔全耗尽才停。
+    # 满层信号用扫荡按钮（不写死 1400），兼容以后 1600/1800。
 
     def find_element_title(self):
         """历练大厅底部"元素试炼"标题条锚点。
@@ -3835,6 +3841,128 @@ class GameBot:
         self.click(*pos)
         time.sleep(0.3)
         return True
+
+    def find_element_sweep(self):
+        """详情页「扫荡」= 当前塔已满层（1400/1600/1800…），不点扫荡，只作满层信号。"""
+        return bool(self.find_template("element-sweep.png", threshold=0.85))
+
+    def find_element_detail_back(self):
+        """是否在试炼详情页：仅认橙黄底返回（back-universal-dark）。
+
+        塔选页命中的是 back-universal（深色圆底），阈值下 dark 模板过不了，
+        可把「详情页却未认出扫荡/挑战」与大厅下滑区分开，避免详情页被拖滑。
+        """
+        img = self.take_screenshot(force_new=True)
+        if img is None:
+            return False
+        tpl = self.template_cache.get("back-universal-dark.png")
+        if tpl is None:
+            path = os.path.join(self.template_dir, "back-universal-dark.png")
+            tpl = cv2.imread(path)
+            if tpl is None:
+                return False
+            self.template_cache["back-universal-dark.png"] = tpl
+        th, tw = tpl.shape[:2]
+        if th > img.shape[0] or tw > img.shape[1]:
+            return False
+        res = cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED)
+        _, score, _, loc = cv2.minMaxLoc(res)
+        cx, cy = loc[0] + tw // 2, loc[1] + th // 2
+        return bool(score >= 0.8 and cx < 110 and cy > 880)
+
+    def find_click_element_back(self):
+        """详情页/塔页左下角返回。"""
+        pos = self.find_back_button()
+        if not pos:
+            return False
+        self.click(*pos)
+        time.sleep(0.5)
+        print("[元素] 点返回离开当前页")
+        return True
+
+    def find_click_element_speedclear(self):
+        """副塔详情页：点橙色「速通」。"""
+        pos = self.find_template("element-speedclear.png", threshold=0.85)
+        if not pos:
+            return False
+        self.click(*pos)
+        time.sleep(0.4)
+        print("[元素] 点击速通")
+        return True
+
+    def find_click_element_reward_close(self):
+        """速通后「恭喜获得」弹层：点中下部空白关闭。"""
+        pos = self.find_template("element-reward-congrats.png", threshold=0.8)
+        if not pos:
+            return False
+        if not self.game_window:
+            return False
+        self.click(self.game_window[0] + 272, self.game_window[1] + 700, human_like=False)
+        time.sleep(0.4)
+        print("[元素] 关闭速通奖励弹层")
+        return True
+
+    def list_lit_element_side_towers(self, img=None):
+        """元素塔页：按固定槽位色彩饱和度筛出亮副塔。
+
+        返回 [(槽位下标, 客户区x, 客户区y), ...]。置灰塔色彩低，阈值 32 可区分
+        实测截图中的动能/极寒（亮）与烈焰等（灰）。
+        """
+        slots = (
+            (120, 350),
+            (400, 310),
+            (95, 470),
+            (455, 455),
+            (145, 600),
+            (400, 575),
+        )
+        if img is None:
+            img = self.take_screenshot(force_new=True)
+        if img is None:
+            return []
+        lit = []
+        h, w = img.shape[:2]
+        for idx, (cx, cy) in enumerate(slots):
+            x0, x1 = max(0, cx - 28), min(w, cx + 28)
+            y0, y1 = max(0, cy - 28), min(h, cy + 28)
+            block = img[y0:y1, x0:x1]
+            if block.size == 0:
+                continue
+            # BGR：通道极差均值 ≈ 色彩丰富度
+            color = float(np.mean(block.max(axis=2) - block.min(axis=2)))
+            if color >= 32.0:
+                lit.append((idx, cx, cy))
+        return lit
+
+    def find_click_element_side_tower(self):
+        """塔页点下一座未耗尽的亮副塔；没有则返回 False。"""
+        lit = self.list_lit_element_side_towers()
+        for idx, cx, cy in lit:
+            if idx in self.element_side_done:
+                continue
+            if not self.game_window:
+                if not self.find_game_window():
+                    return False
+            x = self.game_window[0] + cx
+            y = self.game_window[1] + cy
+            self.click(x, y)
+            time.sleep(0.5)
+            self.element_current_side = idx
+            print(f"[元素] 点击亮副塔槽位 {idx} ({cx},{cy})")
+            return True
+        return False
+
+    def _element_mark_current_tower_done(self):
+        """当前详情页对应的塔（核心或副塔）记为已耗尽。"""
+        if self.element_current_side is None:
+            self.element_core_done = True
+            print("[元素] 核心塔已满层/次数用完，转打副塔")
+        else:
+            self.element_side_done.add(self.element_current_side)
+            print(f"[元素] 副塔槽位 {self.element_current_side} 已耗尽")
+            self.element_current_side = None
+        self.element_no_chance_streak = 0
+        self.element_scroll_count = 0
 
     def find_click_element_start(self):
         """点击"开始游戏"弹窗按钮；无弹窗返回False。"""
@@ -5331,6 +5459,9 @@ class GameBot:
                 if self.find_click_home_close():
                     print("[元素] 关闭首页弹窗")
                     continue
+                # 0a) 速通奖励「恭喜获得」：盖住详情页，须先关再挑战/导航。
+                if self.find_click_element_reward_close():
+                    continue
                 # 0) 每局开局都会弹「已激活技能」确认页：点下方文字区关闭。
                 #    点"下一关"后必然出现；不识别就会一直等，直到过渡超时误走首页导航。
                 if self.find_click_activated_skills():
@@ -5383,7 +5514,7 @@ class GameBot:
                         continue
                     # 已回到核心试炼详情页 -> 本轮结束，清状态继续走下面步骤5点挑战
                     # 用低阈值：次数用完时按钮变灰也能识别，交给步骤5判定停止
-                    if self.find_element_challenge_greyed():
+                    if self.find_element_challenge_greyed() or self.find_element_sweep():
                         self.element_pending_battle = False
                         self.element_after_next = False
                         self.element_scroll_count = 0
@@ -5409,7 +5540,22 @@ class GameBot:
                     self.element_pending_since = time.time()
                     continue
 
-                # 5) 核心试炼详情页 -> 点"挑战"
+                # 4.5) 详情页「扫荡」= 满层：不点扫荡，记耗尽后返回塔页打其他亮塔。
+                #      必须在挑战判定和下滑之前，否则会落到历练大厅无限下滑。
+                if self.find_element_sweep():
+                    self._element_mark_current_tower_done()
+                    self.element_pending_battle = False
+                    self.element_after_next = False
+                    if self.find_click_element_back():
+                        continue
+                    time.sleep(0.3)
+                    continue
+
+                # 4.6) 副塔「速通」：有则先点，奖励弹层由 0a 关闭后再挑战。
+                if self.find_click_element_speedclear():
+                    continue
+
+                # 5) 核心/副塔详情页 -> 点"挑战"
                 # 入口用低阈值(0.78)判断"在详情页"（橙色按钮1.0、灰色按钮0.8x都能命中，
                 # 大厅卡片0.65不会命中），再区分按钮是否可点：
                 #   0.9命中=橙色可点 -> 点挑战；0.9未命中但0.78命中=灰色 -> 次数用完。
@@ -5421,20 +5567,31 @@ class GameBot:
                         self.element_pending_since = time.time()
                         self.element_no_chance_streak = 0
                     else:
-                        # 挑战按钮变灰 = 次数用完。连续3次确认防页面切换瞬间误判。
+                        # 挑战按钮变灰 = 本塔次数用完 → 返回换其他亮塔（不再直接停）。
                         self.element_no_chance_streak += 1
                         if self.element_no_chance_streak >= 3:
-                            if not self.element_no_chance_logged:
-                                print(f"[元素] 剩余次数已用完，共完成 {self.element_count} 轮，脚本停止")
-                                self.element_no_chance_logged = True
-                            self.running = False
-                            break
-                        time.sleep(0.5)
+                            self._element_mark_current_tower_done()
+                            self.find_click_element_back()
+                        else:
+                            time.sleep(0.5)
                     continue
 
-                # 6) 元素试炼塔页 -> 点中央核心塔
+                # 6) 元素试炼塔页：核心未完成先点核心；否则点亮副塔；都无则停止。
                 if self.find_element_tower_page():
-                    self.find_click_element_core_tower()
+                    self.element_scroll_count = 0
+                    if not self.element_core_done:
+                        self.element_current_side = None
+                        self.find_click_element_core_tower()
+                    elif self.find_click_element_side_tower():
+                        pass
+                    else:
+                        if not self.element_no_chance_logged:
+                            print(
+                                f"[元素] 亮副塔已全部打完，共完成 {self.element_count} 轮，脚本停止"
+                            )
+                            self.element_no_chance_logged = True
+                        self.running = False
+                        break
                     continue
 
                 # 7) 历练大厅：找元素试炼标题 -> 点其"挑战"入口（找到即重置下滑计数）
@@ -5443,7 +5600,18 @@ class GameBot:
                     self.find_click_element_entry()
                     continue
 
-                # 8) 下滑阶段：持续下滑露出底部的元素试炼卡片。
+                # 8) 详情页兜底：橙黄底返回在，说明人还在试炼详情页（扫荡模板偶发失配、
+                #    跑马灯挡住等），绝不能走大厅下滑——否则拖的是塔层列表「一直下滑」。
+                if self.find_element_detail_back():
+                    self._element_mark_current_tower_done()
+                    self.element_pending_battle = False
+                    self.element_after_next = False
+                    self.element_scroll_count = 0
+                    if self.find_click_element_back():
+                        print("[元素] 详情页兜底返回（未认出扫荡/挑战，避免误下滑）")
+                    continue
+
+                # 9) 下滑阶段：持续下滑露出底部的元素试炼卡片。
                 #    不依赖易滚出屏幕的锚点，只用计数器；上限到了仍未找到就重新导航。
                 if self.element_scroll_count > 0 and self.element_scroll_count < 6:
                     self.scroll_lobby_down()
@@ -5451,7 +5619,7 @@ class GameBot:
                     time.sleep(0.3)
                     continue
 
-                # 9) 首页/基地 -> 逐层导航进历练大厅，并把下滑计数置1（进入下滑阶段）
+                # 10) 首页/基地 -> 逐层导航进历练大厅，并把下滑计数置1（进入下滑阶段）
                 #    点"基地"后必须等页面切换完成再找"历练大厅"，否则第二次点击扑空。
                 if self.find_base():
                     self.find_click_base()
