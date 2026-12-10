@@ -1674,6 +1674,22 @@ class GameBot:
     BATTLE_IDLE_SLEEP = 0.35
     BATTLE_BUSY_SLEEP = 0.05
     BATTLE_PATROL_LOG_INTERVAL = 60.0
+    # 客户区 ROI（542×1010 校准，带宽松；战斗存在性/门铃灰度只扫小块）
+    # (x1, y1, x2, y2)。return 必须盖住结算中部，禁止再缩成左下角。
+    _BATTLE_ROI = {
+        "battling.png": (0, 0, 542, 240),
+        "battling-3.png": (0, 0, 542, 240),
+        "battling-4.png": (0, 0, 542, 320),
+        "battling-5.png": (0, 0, 542, 240),
+        "choose-skill.png": (0, 90, 542, 430),
+        "choose-skill-1.png": (0, 90, 542, 430),
+        "open-skills.png": (0, 60, 542, 400),
+        "auto-close.png": (60, 220, 480, 720),
+        "think_tank.png": (0, 90, 542, 450),
+        "reconnection.png": (40, 280, 500, 760),
+        "close.png": (320, 0, 542, 220),
+        "return.png": (40, 380, 502, 1000),
+    }
 
     def _note_match_cost(self, elapsed_s):
         """累计一次 matchTemplate 耗时（find_template / ROI / find_all）。"""
@@ -1684,6 +1700,63 @@ class GameBot:
         """累计一次 OCR 引擎调用耗时。"""
         self._ocr_stat_calls = getattr(self, "_ocr_stat_calls", 0) + 1
         self._ocr_stat_ms = getattr(self, "_ocr_stat_ms", 0.0) + elapsed_s * 1000.0
+
+    def _gray_template(self, template_name):
+        """模板灰度缓存（战斗门铃/存在性专用）。"""
+        key = f"gray:{template_name}"
+        cached = self.template_cache.get(key)
+        if cached is not None:
+            return cached
+        tmpl = self.template_cache.get(template_name)
+        if tmpl is None:
+            path = os.path.join(self.template_dir, template_name)
+            tmpl = cv2.imread(path)
+            if tmpl is not None:
+                self.template_cache[template_name] = tmpl
+        if tmpl is None:
+            return None
+        if len(tmpl.shape) == 2:
+            gray = tmpl
+        else:
+            gray = cv2.cvtColor(tmpl, cv2.COLOR_BGR2GRAY)
+        self.template_cache[key] = gray
+        return gray
+
+    def _match_template_roi_gray(self, template_name, roi, threshold=0.8, gray_img=None):
+        """在灰度图指定 ROI 内 matchTemplate；命中返回屏幕坐标中心，否则 None。"""
+        if gray_img is None:
+            img = self.take_screenshot()
+            if img is None:
+                return None
+            if len(img.shape) == 2:
+                gray_img = img
+            else:
+                gray_img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        if gray_img is None or not self.game_window:
+            return None
+        tmpl = self._gray_template(template_name)
+        if tmpl is None:
+            return None
+        gh, gw = gray_img.shape[:2]
+        x1, y1, x2, y2 = roi
+        x1, y1 = max(0, int(x1)), max(0, int(y1))
+        x2, y2 = min(gw, int(x2)), min(gh, int(y2))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        crop = gray_img[y1:y2, x1:x2]
+        th, tw = tmpl.shape[:2]
+        ch, cw = crop.shape[:2]
+        if th > ch or tw > cw:
+            return None
+        t0 = time.perf_counter()
+        result = cv2.matchTemplate(crop, tmpl, cv2.TM_CCOEFF_NORMED)
+        _min_val, max_val, _min_loc, max_loc = cv2.minMaxLoc(result)
+        self._note_match_cost(time.perf_counter() - t0)
+        if max_val < threshold:
+            return None
+        cx = self.game_window[0] + x1 + max_loc[0] + tw // 2
+        cy = self.game_window[1] + y1 + max_loc[1] + th // 2
+        return (cx, cy)
 
     def _match_templates_in_roi(self, img, cx, cy, templates, threshold=0.65,
                                 scale=None, half_w=65, half_h=80, min_tpl_side=0):
@@ -2632,7 +2705,7 @@ class GameBot:
         return self.find_click_skill_pick_one(tag="选技能", choose_threshold=0.8)
 
     def find_battling(self):
-        """判断是否在战斗中"""
+        """判断是否在战斗中（灰度 ROI；选技能等遮罩 UI 仍算在战）。"""
         battles = [
             "battling.png",
             "battling-3.png",
@@ -2643,8 +2716,19 @@ class GameBot:
             "choose-skill-1.png",
             "open-skills.png",
         ]
+        img = self.take_screenshot()
+        if img is None:
+            return None
+        if len(img.shape) == 2:
+            gray = img
+        else:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        rois = self._BATTLE_ROI
         for battle in battles:
-            xy = self.find_template(battle)
+            roi = rois.get(battle)
+            if not roi:
+                continue
+            xy = self._match_template_roi_gray(battle, roi, 0.8, gray_img=gray)
             if xy:
                 if not self.current_battle_time:
                     self.current_battle_time = time.time()
@@ -2652,10 +2736,11 @@ class GameBot:
         return None
 
     def _battle_ui_sentinel(self):
-        """战斗内便宜门铃：是否有需要立刻处理的 UI。
+        """战斗内便宜门铃：是否有需要立刻处理的 UI（灰度 ROI）。
 
         未命中 → 跳过选技能/关闭长串并降频；命中 → 跑完整动作链。
         元素/深渊选技能标题阈值用 0.55，避免门铃比正式识别更严而漏检。
+        return.png ROI 必须盖住结算中部（见 _BATTLE_ROI）。
         """
         choose_th = 0.55 if self.mode in (4, 5) else 0.8
         checks = (
@@ -2668,8 +2753,17 @@ class GameBot:
             ("close.png", 0.8),
             ("return.png", 0.8),
         )
+        img = self.take_screenshot()
+        if img is None:
+            return False
+        if len(img.shape) == 2:
+            gray = img
+        else:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        rois = self._BATTLE_ROI
         for name, th in checks:
-            if self.find_template(name, th):
+            roi = rois.get(name)
+            if roi and self._match_template_roi_gray(name, roi, th, gray_img=gray):
                 return True
         return False
 

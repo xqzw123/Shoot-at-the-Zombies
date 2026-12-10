@@ -96,5 +96,86 @@ class TestBattleInnerLoopSentinel(unittest.TestCase):
         self.assertIn("_note_match_cost", find_src)
 
 
+class TestBattleRoiGray(unittest.TestCase):
+    """第二轮：战斗门铃/存在性走灰度 ROI；结算 return 必须盖住中部。"""
+
+    def test_roi_gray_helper_exists(self):
+        src = _source()
+        self.assertIn("def _match_template_roi_gray", src)
+        self.assertIn("_BATTLE_ROI", src)
+
+    def test_return_roi_covers_settlement_center(self):
+        """上次翻车：return ROI 缩在左下 (0,780)-(320,1010)。中部结算返回必须盖住。"""
+        import game_bot
+
+        roi = game_bot.GameBot._BATTLE_ROI["return.png"]
+        x1, y1, x2, y2 = roi
+        self.assertLessEqual(x1, 80)
+        self.assertGreaterEqual(x2, 460)
+        self.assertLessEqual(y1, 450)
+        self.assertGreaterEqual(y2, 950)
+        # 必须覆盖客户区水平中线 x=271
+        self.assertLessEqual(x1, 271)
+        self.assertGreaterEqual(x2, 271)
+
+    def test_presence_keeps_skill_overlay_templates(self):
+        """选技能遮罩盖住 HUD 时仍须判在战：find_battling 不能变成 HUD-only。"""
+        src = _method_source("GameBot", "find_battling")
+        for name in (
+            "choose-skill.png",
+            "choose-skill-1.png",
+            "open-skills.png",
+            "auto-close.png",
+        ):
+            self.assertIn(name, src)
+        self.assertIn("_match_template_roi_gray", src)
+
+    def test_sentinel_uses_roi_gray(self):
+        src = _method_source("GameBot", "_battle_ui_sentinel")
+        self.assertIn("_match_template_roi_gray", src)
+        self.assertIn("return.png", src)
+
+    def test_no_exit_miss_streak(self):
+        """本轮不做 miss×N 出环。"""
+        src = _source()
+        self.assertNotIn("BATTLE_EXIT_MISS_STREAK", src)
+
+    def test_roi_gray_hits_inside_and_misses_outside(self):
+        import numpy as np
+        import game_bot
+
+        bot = game_bot.GameBot.__new__(game_bot.GameBot)
+        bot.game_window = (100, 200, 542, 1010)
+        bot.template_cache = {}
+        bot.template_dir = os.path.join(ROOT, "templates")
+        bot._match_stat_calls = 0
+        bot._match_stat_ms = 0.0
+        bot.match_log_enabled = False
+
+        # 合成模板，避开 cv2.imread 对中文路径的兼容问题
+        tw, th = 40, 20
+        tpl = np.zeros((th, tw), dtype=np.uint8)
+        tpl[:, :] = 40
+        tpl[4:16, 8:32] = 220
+        bot.template_cache["gray:return.png"] = tpl
+
+        gray = np.zeros((1010, 542), dtype=np.uint8)
+        # 放在结算中部偏下（先前左下 ROI 会漏）
+        ox, oy = 200, 600
+        gray[oy : oy + th, ox : ox + tw] = tpl
+
+        roi = game_bot.GameBot._BATTLE_ROI["return.png"]
+        hit = bot._match_template_roi_gray("return.png", roi, 0.8, gray_img=gray)
+        self.assertIsNotNone(hit)
+        # 屏幕坐标 = 窗口原点 + ROI/图内偏移
+        self.assertEqual(hit[0], 100 + ox + tw // 2)
+        self.assertEqual(hit[1], 200 + oy + th // 2)
+
+        # 旧的危险左下 ROI：中部图案应 miss
+        bad_roi = (0, 780, 320, 1010)
+        miss = bot._match_template_roi_gray("return.png", bad_roi, 0.8, gray_img=gray)
+        self.assertIsNone(miss)
+
+
 if __name__ == "__main__":
     unittest.main()
