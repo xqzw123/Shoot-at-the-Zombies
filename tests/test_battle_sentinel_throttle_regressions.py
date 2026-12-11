@@ -176,6 +176,50 @@ class TestBattleRoiGray(unittest.TestCase):
         miss = bot._match_template_roi_gray("return.png", bad_roi, 0.8, gray_img=gray)
         self.assertIsNone(miss)
 
+    def test_choose_skill_roi_covers_abyss_with_monster_panel(self):
+        """深渊选技能上方有「本层怪物」时，标题中心落到 y≈456。
+
+        旧 ROI 下沿 430 裁掉标题 → 门铃不响 → 战斗循环空转不点卡。
+        """
+        import cv2
+        import numpy as np
+        import game_bot
+
+        fixture = os.path.join(
+            ROOT, "tests", "fixtures", "abyss_choose_skill_monsters.png"
+        )
+        self.assertTrue(os.path.isfile(fixture), "缺少深渊选技能夹具截图")
+        # 中文路径下 cv2.imread 会失败，用 imdecode
+        img = cv2.imdecode(np.fromfile(fixture, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertIsNotNone(img)
+
+        bot = game_bot.GameBot.__new__(game_bot.GameBot)
+        bot.game_window = (0, 0, 542, 1010)
+        bot.template_cache = {}
+        bot.template_dir = os.path.join(ROOT, "templates")
+        bot._match_stat_calls = 0
+        bot._match_stat_ms = 0.0
+        bot.match_log_enabled = False
+        bot.mode = 4
+        bot._screenshot_bgr = img
+        bot._screenshot_time = 1e18
+        bot._screenshot_ttl = 1e9
+        # 预载灰度模板，避开绝对中文路径下 cv2.imread 失败
+        for name in ("choose-skill.png", "choose-skill-1.png"):
+            path = os.path.join(bot.template_dir, name)
+            tpl = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            self.assertIsNotNone(tpl, "缺少模板 %s" % name)
+            bot.template_cache["gray:%s" % name] = tpl
+
+        x1, y1, x2, y2 = game_bot.GameBot._BATTLE_ROI["choose-skill.png"]
+        self.assertGreaterEqual(
+            y2, 500, "choose-skill ROI 下沿须盖住深渊怪物面板下的标题"
+        )
+        self.assertTrue(
+            bot._battle_ui_sentinel(),
+            "深渊选技能帧门铃必须命中，否则不会走 find_click_skill",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

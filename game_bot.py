@@ -1681,8 +1681,9 @@ class GameBot:
         "battling-3.png": (0, 0, 542, 240),
         "battling-4.png": (0, 0, 542, 320),
         "battling-5.png": (0, 0, 542, 240),
-        "choose-skill.png": (0, 90, 542, 430),
-        "choose-skill-1.png": (0, 90, 542, 430),
+        # 深渊「本层怪物」面板会把「选择技能」标题顶到 y≈456；下沿须盖住标题。
+        "choose-skill.png": (0, 90, 542, 520),
+        "choose-skill-1.png": (0, 90, 542, 520),
         "open-skills.png": (0, 60, 542, 400),
         "auto-close.png": (60, 220, 480, 720),
         "think_tank.png": (0, 90, 542, 450),
