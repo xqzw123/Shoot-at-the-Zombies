@@ -498,6 +498,10 @@ class GameBot:
         # role=accept 本局等对方拉我并接受；每局结束点返回时翻转。
         # 中途启动时 role=None，用画面房主或配置的起始角色判定。
         self.mutual_mode = rich_mode == 3
+        # 蹭好友票(rich_mode=4)：只等好友邀请，进房后核对房主，不是好友就离开。
+        self.hitchhike_mode = rich_mode == 4
+        self._hitchhike_join_ts = 0.0
+        self._hitchhike_leave_streak = 0
         self.mutual_start_role = mutual_start_role if mutual_start_role in ("invite", "accept") else "invite"
         self._mutual_role = None
         self._mutual_last_flip_ts = 0.0
@@ -5141,6 +5145,38 @@ class GameBot:
                 return max(20, gap // 3)
         return 35
 
+    def _waiting_friend_invite(self):
+        """互环被动局 / 蹭好友票：只应答好友的组队邀请。"""
+        if not self.friend_name:
+            return False
+        if self.hitchhike_mode:
+            return True
+        return self.mutual_mode and self._mutual_role == "accept"
+
+    def _hitchhike_should_leave(self, hosts):
+        """进房后底部名单里没有好友 → 离开。OCR 空结果不离开，避免误退。
+
+        不只看最左房主：OCR 左右排反时好友仍在画面里，不能离房。
+        """
+        if not hosts:
+            return False
+        target = self._normalize_friend_text(self.friend_name)
+        return not any(self._friend_name_matches(target, n) for n, _ in hosts)
+
+    def _hitchhike_try_leave(self, hosts, now=None):
+        """接邀请后宽限 4 秒，且连续两帧都看不到好友才离房。"""
+        now = time.time() if now is None else now
+        if now - self._hitchhike_join_ts < 4:
+            return False
+        if self._hitchhike_should_leave(hosts):
+            self._hitchhike_leave_streak += 1
+            if self._hitchhike_leave_streak >= 2:
+                self._hitchhike_leave_streak = 0
+                return True
+            return False
+        self._hitchhike_leave_streak = 0
+        return False
+
     def _mutual_try_accept(self):
         """被动方：多人邀请列表里逐行核对邀请人，只点好友那一行的「接受」。
 
@@ -5149,7 +5185,7 @@ class GameBot:
         好友不在列表中时点「拒绝」清掉一个非好友邀请，下一轮好友升到可见
         位置再接受。返回是否处理过。
         """
-        if not self.mutual_mode or not self.friend_name or self._mutual_role != "accept":
+        if not self._waiting_friend_invite():
             return False
         if time.time() - self._mutual_accept_fail_ts < 5:
             return False
@@ -5178,13 +5214,18 @@ class GameBot:
             if pos:
                 self.click(*pos)
                 self._mutual_accept_fail_ts = 0.0
-                print(f"[互环] 接受「{hit_raw}」的邀请 @客户区{hit}，本局对方开房")
+                tag = "蹭票" if self.hitchhike_mode else "互环"
+                print(f"[{tag}] 接受「{hit_raw}」的邀请 @客户区{hit}，本局对方开房")
+                if self.hitchhike_mode:
+                    self._hitchhike_join_ts = time.time()
+                    self._hitchhike_leave_streak = 0
                 time.sleep(0.5)
                 return True
 
         # 日志只列真正的邀请行（能配上接受按钮的昵称），不再打印全屏噪声
         seen = [raw for _, raw, cy in rows if any(abs(b[1] - cy) <= tol for b in buttons)]
-        print(f"[互环] 邀请列表中无好友「{self.friend_name}」（候选：{seen}），点拒绝")
+        tag = "蹭票" if self.hitchhike_mode else "互环"
+        print(f"[{tag}] 邀请列表中无好友「{self.friend_name}」（候选：{seen}），点拒绝")
         self.find_click_reject_invite()
         self._mutual_accept_fail_ts = time.time()
         time.sleep(0.2)
@@ -5782,12 +5823,12 @@ class GameBot:
             # 互环模式：先处理「组队邀请」弹窗。
             # 注意必须早于通用关闭——弹窗右上角 X 与 home-close-2.png 匹配 0.948，
             # 先走通用关闭会把邀请弹窗直接关掉，永远接不到对方邀请。
-            if self.mutual_mode and self._mutual_try_accept():
+            if (self.mutual_mode or self.hitchhike_mode) and self._mutual_try_accept():
                 continue
 
-            # 互环模式：右下角「是否邀请上局队友」快捷弹窗会盖住对方发来的
+            # 互环/蹭票：右下角「是否邀请上局队友」快捷弹窗会盖住对方发来的
             # 组队邀请弹窗，主动点「取消」清掉；必须早于通用关闭/确定。
-            if self.mutual_mode and self.find_click_last_team_cancel():
+            if (self.mutual_mode or self.hitchhike_mode) and self.find_click_last_team_cancel():
                 continue
 
             # 主线自动下一关：必须先于通用返回/领取拦截结算页，否则意图丢失。
@@ -5990,6 +6031,16 @@ class GameBot:
                                 self.find_click_start_game_button()
                                 self.find_click_start_challenge()
                         # role=accept：什么都不做，等对方邀请弹窗（前置检测会处理）
+
+                # 蹭好友票：首页/房间挂机等邀请；进房后房主不是好友就离开。
+                if self.rich_mode == 4:
+                    if self.find_in_huanqiu_team():
+                        img = self.take_screenshot(force_new=True)
+                        hosts = self._ocr_room_host(img) if img is not None else []
+                        if self._hitchhike_try_leave(hosts):
+                            seen = [raw for _, raw in hosts]
+                            print(f"[蹭票] 房间名单无好友「{self.friend_name}」（{seen}），离开")
+                            self.find_click_dont_battle_return()
 
                 # 土豪消费模式：0 出票邀请，2 单人自己开
                 if self.rich_mode in (0, 2):
@@ -6553,6 +6604,14 @@ class GameBotGUI:
             command=self.on_rich_mode_changed,
         )
         self.rich_mutual_radio.pack(side=tk.LEFT, padx=5, before=self.rich_normal_radio)
+        self.rich_hitchhike_radio = ttk.Radiobutton(
+            self.rich_radio_frame,
+            text="蹭好友票",
+            variable=self.rich_mode_var,
+            value=4,
+            command=self.on_rich_mode_changed,
+        )
+        self.rich_hitchhike_radio.pack(side=tk.LEFT, padx=5, before=self.rich_normal_radio)
 
         # 指定好友：挂在「我是土豪（出票）」下，独占第二行，仅环球模式可见
         self.friend_invite_frame = ttk.Frame(self.rich_mode_frame)
@@ -6893,15 +6952,17 @@ class GameBotGUI:
             self.zhentu_g_frame.grid_remove()
             self.rich_mode_label.grid(row=2, column=0, padx=10, pady=5, sticky=tk.W)
             self.rich_mode_frame.grid(row=2, column=1, columnspan=2, padx=10, pady=5, sticky=tk.W)
-            # 远征不支持单人/互环：隐藏并回退到出票模式，避免旧配置仍按单人逻辑跑
+            # 远征不支持单人/互环/蹭票：隐藏并回退到出票模式，避免旧配置仍按单人逻辑跑
             if mode == "普通远征":
                 self.rich_single_radio.pack_forget()
                 self.rich_mutual_radio.pack_forget()
-                if self.rich_mode_var.get() in (2, 3):
+                self.rich_hitchhike_radio.pack_forget()
+                if self.rich_mode_var.get() in (2, 3, 4):
                     self.rich_mode_var.set(0)
             else:
                 self.rich_single_radio.pack(side=tk.LEFT, padx=5, before=self.rich_poor_radio)
                 self.rich_mutual_radio.pack(side=tk.LEFT, padx=5, before=self.rich_normal_radio)
+                self.rich_hitchhike_radio.pack(side=tk.LEFT, padx=5, before=self.rich_normal_radio)
         elif mode == "寰球征途":
             self.rich_mode_label.grid_remove()
             self.rich_mode_frame.grid_remove()
@@ -6928,13 +6989,13 @@ class GameBotGUI:
         self.on_rich_mode_changed()
 
     def on_rich_mode_changed(self):
-        """环球下：土豪出票/互环都显示好友名；互环必填且隐藏勾选框。"""
+        """环球下：土豪出票/互环/蹭票都显示好友名；互环和蹭票必填且隐藏勾选框。"""
         rich = self.rich_mode_var.get()
-        show_friend = self.mode_var.get() == "环球" and rich in (0, 3)
+        show_friend = self.mode_var.get() == "环球" and rich in (0, 3, 4)
         if show_friend:
             self.friend_invite_frame.grid(row=1, column=0, sticky=tk.W, pady=(4, 0))
-            # 互环必填好友名，勾选框无意义；土豪出票保留勾选
-            if rich == 3:
+            # 互环/蹭票必填好友名，勾选框无意义；土豪出票保留勾选
+            if rich in (3, 4):
                 self.friend_invite_check.pack_forget()
             elif self.friend_invite_check.winfo_manager() != "pack":
                 self.friend_invite_check.pack(side=tk.LEFT, padx=(5, 2), before=self.friend_name_entry)
@@ -6994,11 +7055,12 @@ class GameBotGUI:
             )
             friend_name = self.friend_name_var.get().strip()
             mutual_mode = mode == 0 and rich_mode == 3
-            if mutual_mode and not friend_name:
-                messagebox.showerror("错误", "互环模式必须填写对方游戏昵称")
+            hitchhike_mode = mode == 0 and rich_mode == 4
+            if (mutual_mode or hitchhike_mode) and not friend_name:
+                messagebox.showerror("错误", "互环 / 蹭好友票必须填写对方游戏昵称")
                 return
-            # 互环模式下好友名必填，勾选框已隐藏，忽略其残留状态
-            if not mutual_mode:
+            # 互环/蹭票好友名必填，勾选框已隐藏，忽略其残留状态
+            if not (mutual_mode or hitchhike_mode):
                 if self.friend_invite_var.get() and not friend_name:
                     messagebox.showerror("错误", "已勾选「指定好友」，请输入好友昵称")
                     return
@@ -7071,6 +7133,8 @@ class GameBotGUI:
                 print(f"[好友] 已开启指定好友：{friend_name}（邀请冷却 60s）")
             if mutual_mode:
                 print(f"[互环] 已开启：对方「{friend_name}」，默认我先拉（对局中启动则按画面房主判定）")
+            if hitchhike_mode:
+                print(f"[蹭票] 已开启：只等「{friend_name}」邀请，进错房离开")
             if exclude_ammo:
                 print("[选技能] 已开启：排除枪械「元素弹药」")
             print(f"[技能方案] 当前使用方案{getattr(self, '_current_preset', 1)}")
@@ -7094,6 +7158,7 @@ class GameBotGUI:
                 self.rich_single_radio,
                 self.rich_poor_radio,
                 self.rich_mutual_radio,
+                self.rich_hitchhike_radio,
             ):
                 radio.config(state=tk.DISABLED)
             self.friend_invite_check.config(state=tk.DISABLED)
@@ -7160,6 +7225,7 @@ class GameBotGUI:
             self.rich_single_radio,
             self.rich_poor_radio,
             self.rich_mutual_radio,
+            self.rich_hitchhike_radio,
         ):
             radio.config(state=tk.NORMAL)
         self.friend_invite_check.config(state=tk.NORMAL)
